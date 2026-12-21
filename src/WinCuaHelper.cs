@@ -378,6 +378,8 @@ namespace WinCuaHelper
                 case "launch_app":
                     CheckFailsafe(req);
                     return CmdLaunchApp(req);
+                case "release_all":
+                    return CmdReleaseAll();
                 default:
                     throw new Exception("Unknown command: " + cmd);
             }
@@ -1051,6 +1053,21 @@ namespace WinCuaHelper
             return res;
         }
 
+        private static object CmdReleaseAll()
+        {
+            ushort[] mods = new ushort[] { 0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x5B, 0x5C };
+            for (int i = 0; i < mods.Length; i++)
+            {
+                try { SendVirtualKey(mods[i], true); } catch { }
+            }
+            try { SendMouseFlag(Native.MOUSEEVENTF_LEFTUP, 0); } catch { }
+            try { SendMouseFlag(Native.MOUSEEVENTF_RIGHTUP, 0); } catch { }
+            try { SendMouseFlag(Native.MOUSEEVENTF_MIDDLEUP, 0); } catch { }
+            var res = new Dictionary<string, object>();
+            res["released"] = true;
+            return res;
+        }
+
         private static object CmdTypeText(Dictionary<string, object> req)
         {
             string text = GetString(req, "text", "");
@@ -1081,9 +1098,17 @@ namespace WinCuaHelper
                 IntPtr hkl = GetForegroundKeyboardLayout();
                 int unicodeDelay = Math.Max(intervalMs, 10);
 
+                int typedCount = 0;
                 for (int i = 0; i < text.Length; i++)
                 {
-                    CheckFailsafe(req);
+                    try
+                    {
+                        CheckFailsafe(req);
+                    }
+                    catch (Exception ex)
+                    {
+                        throw new Exception(ex.Message + " (typed " + typedCount + "/" + text.Length + " characters before abort)");
+                    }
                     char ch = text[i];
                     if (ch == '\r')
                     {
@@ -1125,6 +1150,7 @@ namespace WinCuaHelper
                         SendUnicodeChar(ch);
                         Thread.Sleep(unicodeDelay);
                     }
+                    typedCount++;
                 }
 
                 if (pressEnter)
@@ -1387,8 +1413,8 @@ namespace WinCuaHelper
 
                 if (!skip && qLower.Length > 0)
                 {
-                    bool nameHit = name.ToLowerInvariant().IndexOf(qLower) >= 0;
-                    bool idHit = automationId.ToLowerInvariant().IndexOf(qLower) >= 0;
+                    bool nameHit = ContainsIgnoreCase(name, qLower);
+                    bool idHit = ContainsIgnoreCase(automationId, qLower);
                     if (!nameHit && !idHit)
                     {
                         skip = true;
@@ -1489,11 +1515,23 @@ namespace WinCuaHelper
 
             string windowTitle;
             IntPtr hwnd = ResolveTargetWindowHwnd(req, out windowTitle);
+            bool useInvoke = GetBool(req, "useInvoke", false);
+
+            // Restore & focus before scanning UI tree so minimized windows expose valid elements and fresh bounds.
+            if (!useInvoke || Native.IsIconic(hwnd))
+            {
+                if (Native.GetForegroundWindow() != hwnd || Native.IsIconic(hwnd))
+                {
+                    var focusReq = new Dictionary<string, object>();
+                    focusReq["hwnd"] = hwnd.ToInt64();
+                    CmdFocusWindow(focusReq);
+                }
+            }
+
             int maxDepth = Clamp(GetInt(req, "maxDepth", 6), 1, 10);
             int maxNodes = Clamp(GetInt(req, "maxNodes", 200), 1, 400);
             int timeoutMs = Clamp(GetInt(req, "timeoutMs", 2500), 100, 5000);
             int index = Math.Max(0, GetInt(req, "index", 0));
-            bool useInvoke = GetBool(req, "useInvoke", false);
             string button = GetString(req, "button", "left");
             int clicks = Clamp(GetInt(req, "clicks", 1), 1, 3);
 
@@ -1535,7 +1573,7 @@ namespace WinCuaHelper
                 throw new Exception("Target UI element does not have clickable screen bounds.");
             }
 
-            // Ensure the target window is actually in the foreground before clicking screen coordinates.
+            // Ensure the target window is still in the foreground before clicking screen coordinates.
             if (Native.GetForegroundWindow() != hwnd || Native.IsIconic(hwnd))
             {
                 var focusReq = new Dictionary<string, object>();
@@ -2165,6 +2203,7 @@ namespace WinCuaHelper
             m["meta"] = 0x5B;
             m["super"] = 0x5B;
             m["apps"] = 0x5D;
+            m["+"] = 0x6B; // VK_ADD avoids Shift+4 -> Ctrl+4 on Turkish Q layouts
 
             // Control & editing
             m["enter"] = 0x0D;

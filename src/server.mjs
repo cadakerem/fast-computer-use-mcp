@@ -14,6 +14,8 @@ class HelperClient {
     this.rl = null;
     this.nextId = 1;
     this.pending = new Map();
+    this.queue = Promise.resolve();
+    this.needsReleaseAll = false;
     this.closed = false;
   }
 
@@ -36,6 +38,9 @@ class HelperClient {
     this.rl = rl;
 
     rl.on("line", (line) => {
+      if (this.proc !== proc) {
+        return;
+      }
       if (!line || !line.trim()) {
         return;
       }
@@ -60,6 +65,9 @@ class HelperClient {
     });
 
     proc.stdin.on("error", (err) => {
+      if (this.proc !== proc) {
+        return;
+      }
       this.rejectAll(new Error(`Helper stdin error: ${err.message}`));
     });
 
@@ -68,11 +76,17 @@ class HelperClient {
     });
 
     proc.on("error", (err) => {
+      if (this.proc !== proc) {
+        return;
+      }
       this.rejectAll(new Error(`Helper process error: ${err.message}`));
       this.proc = null;
     });
 
     proc.on("exit", (code, signal) => {
+      if (this.proc !== proc) {
+        return;
+      }
       this.rejectAll(new Error(`Helper exited (code=${code}, signal=${signal}).`));
       this.proc = null;
     });
@@ -90,7 +104,8 @@ class HelperClient {
     if (cmd === "type_text") {
       const len = typeof params.text === "string" ? params.text.length : 0;
       const interval = Math.max(0, Math.min(500, Number(params.intervalMs ?? 5)));
-      const perChar = params.mode === "paste" ? 5 : Math.max(interval, 15);
+      // Account for Windows Sleep timer granularity (~15.6ms) + SendInput overhead.
+      const perChar = params.mode === "paste" ? 5 : interval + 50;
       return Math.min(120000, Math.max(20000, 5000 + len * perChar));
     }
     if (cmd === "press_key") {
@@ -106,24 +121,26 @@ class HelperClient {
   }
 
   killProc() {
-    if (this.rl) {
+    const oldProc = this.proc;
+    const oldRl = this.rl;
+    this.proc = null;
+    this.rl = null;
+    if (oldRl) {
       try {
-        this.rl.close();
+        oldRl.close();
       } catch {}
-      this.rl = null;
     }
-    if (this.proc) {
+    if (oldProc) {
       try {
-        this.proc.stdin.end();
+        oldProc.stdin.end();
       } catch {}
       try {
-        this.proc.kill();
+        oldProc.kill();
       } catch {}
-      this.proc = null;
     }
   }
 
-  call(cmd, params = {}, timeoutMs = undefined) {
+  _sendNow(cmd, params = {}, timeoutMs = undefined) {
     if (this.closed) {
       return Promise.reject(new Error("Helper client is closed."));
     }
@@ -140,7 +157,7 @@ class HelperClient {
           const err = new Error(
             `Helper command '${cmd}' timed out after ${effectiveTimeout}ms (helper restarted to prevent duplicate actions).`
           );
-          // Kill the stuck/in-flight daemon so it cannot keep executing after returning timeout.
+          this.needsReleaseAll = true;
           this.killProc();
           this.rejectAll(err);
           reject(err);
@@ -157,6 +174,27 @@ class HelperClient {
         reject(err);
       }
     });
+  }
+
+  call(cmd, params = {}, timeoutMs = undefined) {
+    if (this.closed) {
+      return Promise.reject(new Error("Helper client is closed."));
+    }
+    // Serialize calls FIFO so a short queued command's timeout never kills a running long command.
+    const run = this.queue.then(async () => {
+      if (this.closed) {
+        throw new Error("Helper client is closed.");
+      }
+      if (this.needsReleaseAll && cmd !== "release_all") {
+        this.needsReleaseAll = false;
+        try {
+          await this._sendNow("release_all", {}, 5000);
+        } catch {}
+      }
+      return this._sendNow(cmd, params, timeoutMs);
+    });
+    this.queue = run.catch(() => {});
+    return run;
   }
 
   close() {
