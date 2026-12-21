@@ -136,6 +136,9 @@ namespace WinCuaHelper
         [DllImport("user32.dll")]
         public static extern short GetKeyState(int nVirtKey);
 
+        [DllImport("user32.dll")]
+        public static extern short GetAsyncKeyState(int vKey);
+
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool OpenClipboard(IntPtr hWndNewOwner);
 
@@ -378,6 +381,8 @@ namespace WinCuaHelper
                 case "launch_app":
                     CheckFailsafe(req);
                     return CmdLaunchApp(req);
+                case "backend_info":
+                    return CmdBackendInfo();
                 case "release_all":
                     return CmdReleaseAll();
                 default:
@@ -399,6 +404,29 @@ namespace WinCuaHelper
                     throw new Exception("FAILSAFE_TRIGGERED: Cursor is at top-left corner (0,0). Move cursor away to resume.");
                 }
             }
+        }
+
+        private static Dictionary<string, object> CmdBackendInfo()
+        {
+            var caps = new Dictionary<string, object>();
+            caps["screenshot"] = true;
+            caps["uiTree"] = true;
+            caps["uiInvoke"] = true;
+            caps["unicodeTyping"] = true;
+            caps["clipboardPaste"] = true;
+            caps["mouseDrag"] = true;
+            caps["openUrl"] = true;
+            caps["launchApp"] = true;
+            caps["failsafe"] = true;
+            caps["releaseAll"] = true;
+
+            var info = new Dictionary<string, object>();
+            info["protocolVersion"] = 1;
+            info["platform"] = "win32";
+            info["displayServer"] = "win32";
+            info["accessibilityEngine"] = "ui-automation";
+            info["capabilities"] = caps;
+            return info;
         }
 
         private static Dictionary<string, object> CmdScreenInfo()
@@ -426,6 +454,10 @@ namespace WinCuaHelper
             Native.GetCursorPos(out cur);
 
             var result = new Dictionary<string, object>();
+            result["protocolVersion"] = 1;
+            result["platform"] = "win32";
+            result["displayServer"] = "win32";
+            result["accessibilityEngine"] = "ui-automation";
             result["primary"] = RectToDict(primary.Bounds);
             result["virtualScreen"] = RectToDict(virt);
             result["monitors"] = monitors;
@@ -500,7 +532,9 @@ namespace WinCuaHelper
                 }
 
                 var item = new Dictionary<string, object>();
-                item["hwnd"] = hWnd.ToInt64();
+                long hwndVal = hWnd.ToInt64();
+                item["windowId"] = hwndVal.ToString();
+                item["hwnd"] = hwndVal;
                 item["title"] = title;
                 item["process"] = procName;
                 item["pid"] = (int)pid;
@@ -533,10 +567,28 @@ namespace WinCuaHelper
                    TrCompare.IndexOf(haystack, needle, System.Globalization.CompareOptions.IgnoreCase) >= 0;
         }
 
+        private static long TryGetTargetHwnd(Dictionary<string, object> req)
+        {
+            if (HasValue(req, "windowId"))
+            {
+                string raw = Convert.ToString(req["windowId"]).Trim();
+                long parsed;
+                if (long.TryParse(raw, out parsed) && parsed != 0)
+                {
+                    return parsed;
+                }
+            }
+            if (HasValue(req, "hwnd"))
+            {
+                return GetLong(req, "hwnd", 0);
+            }
+            return 0;
+        }
+
         private static Dictionary<string, object> FindWindowMatch(Dictionary<string, object> req, string titleOverride)
         {
             List<Dictionary<string, object>> windows = EnumerateAppWindows();
-            long targetHwnd = HasValue(req, "hwnd") ? GetLong(req, "hwnd", 0) : 0;
+            long targetHwnd = TryGetTargetHwnd(req);
             string targetTitle = titleOverride != null ? titleOverride : GetString(req, "title", "");
             string targetProcess = GetString(req, "process", "");
 
@@ -1056,15 +1108,53 @@ namespace WinCuaHelper
         private static object CmdReleaseAll()
         {
             ushort[] mods = new ushort[] { 0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x5B, 0x5C };
+            var releasedKeys = new List<int>();
             for (int i = 0; i < mods.Length; i++)
             {
-                try { SendVirtualKey(mods[i], true); } catch { }
+                if ((Native.GetAsyncKeyState(mods[i]) & 0x8000) != 0)
+                {
+                    try
+                    {
+                        SendVirtualKey(mods[i], true);
+                        releasedKeys.Add(mods[i]);
+                    }
+                    catch { }
+                }
             }
-            try { SendMouseFlag(Native.MOUSEEVENTF_LEFTUP, 0); } catch { }
-            try { SendMouseFlag(Native.MOUSEEVENTF_RIGHTUP, 0); } catch { }
-            try { SendMouseFlag(Native.MOUSEEVENTF_MIDDLEUP, 0); } catch { }
+
+            var releasedButtons = new List<string>();
+            if ((Native.GetAsyncKeyState(0x01) & 0x8000) != 0)
+            {
+                try
+                {
+                    SendMouseFlag(Native.MOUSEEVENTF_LEFTUP, 0);
+                    releasedButtons.Add("left");
+                }
+                catch { }
+            }
+            if ((Native.GetAsyncKeyState(0x02) & 0x8000) != 0)
+            {
+                try
+                {
+                    SendMouseFlag(Native.MOUSEEVENTF_RIGHTUP, 0);
+                    releasedButtons.Add("right");
+                }
+                catch { }
+            }
+            if ((Native.GetAsyncKeyState(0x04) & 0x8000) != 0)
+            {
+                try
+                {
+                    SendMouseFlag(Native.MOUSEEVENTF_MIDDLEUP, 0);
+                    releasedButtons.Add("middle");
+                }
+                catch { }
+            }
+
             var res = new Dictionary<string, object>();
             res["released"] = true;
+            res["releasedKeys"] = releasedKeys;
+            res["releasedButtons"] = releasedButtons;
             return res;
         }
 
@@ -1232,7 +1322,7 @@ namespace WinCuaHelper
         private static IntPtr ResolveTargetWindowHwnd(Dictionary<string, object> req, out string windowTitle)
         {
             windowTitle = "";
-            bool hasTarget = HasValue(req, "hwnd") || GetString(req, "title", "").Length > 0 || GetString(req, "process", "").Length > 0;
+            bool hasTarget = HasValue(req, "windowId") || HasValue(req, "hwnd") || GetString(req, "title", "").Length > 0 || GetString(req, "process", "").Length > 0;
             if (hasTarget)
             {
                 Dictionary<string, object> match = FindWindowMatch(req, null);
@@ -1274,7 +1364,7 @@ namespace WinCuaHelper
             matchedElements = new List<AutomationElement>();
             truncated = false;
 
-            string qLower = (query ?? "").Trim().ToLowerInvariant();
+            string qTrim = (query ?? "").Trim();
             string typeLower = (controlTypeFilter ?? "").Trim().ToLowerInvariant();
             var sw = Stopwatch.StartNew();
             var walker = TreeWalker.ControlViewWalker;
@@ -1411,10 +1501,10 @@ namespace WinCuaHelper
                     }
                 }
 
-                if (!skip && qLower.Length > 0)
+                if (!skip && qTrim.Length > 0)
                 {
-                    bool nameHit = ContainsIgnoreCase(name, qLower);
-                    bool idHit = ContainsIgnoreCase(automationId, qLower);
+                    bool nameHit = ContainsIgnoreCase(name, qTrim);
+                    bool idHit = ContainsIgnoreCase(automationId, qTrim);
                     if (!nameHit && !idHit)
                     {
                         skip = true;
@@ -1495,7 +1585,9 @@ namespace WinCuaHelper
             sw.Stop();
 
             var res = new Dictionary<string, object>();
-            res["hwnd"] = hwnd.ToInt64();
+            long hwndVal = hwnd.ToInt64();
+            res["windowId"] = hwndVal.ToString();
+            res["hwnd"] = hwndVal;
             res["windowTitle"] = windowTitle;
             res["count"] = elements.Count;
             res["truncated"] = truncated;
@@ -1554,7 +1646,7 @@ namespace WinCuaHelper
             Dictionary<string, object> targetInfo = elements[index];
             AutomationElement targetEl = matched[index];
 
-            if (useInvoke)
+            if (useInvoke && button.Equals("left", StringComparison.OrdinalIgnoreCase) && clicks == 1)
             {
                 object patObj;
                 if (targetEl.TryGetCurrentPattern(InvokePattern.Pattern, out patObj))
@@ -1621,6 +1713,7 @@ namespace WinCuaHelper
             {
                 Dictionary<string, object> w = allWindows[i];
                 var cw = new Dictionary<string, object>();
+                cw["windowId"] = w["windowId"];
                 cw["hwnd"] = w["hwnd"];
                 cw["title"] = w["title"];
                 cw["process"] = w["process"];
@@ -1655,7 +1748,9 @@ namespace WinCuaHelper
 
             var res = new Dictionary<string, object>();
             res["foreground"] = fgWindow;
-            res["targetHwnd"] = hwnd.ToInt64();
+            long targetVal = hwnd.ToInt64();
+            res["targetWindowId"] = targetVal.ToString();
+            res["targetHwnd"] = targetVal;
             res["targetTitle"] = windowTitle;
             res["windows"] = compactWindows;
             res["count"] = elements.Count;

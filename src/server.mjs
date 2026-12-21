@@ -1,15 +1,61 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import readline from "node:readline";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const HELPER_PATH = path.join(__dirname, "WinCuaHelper.exe");
 
-class HelperClient {
-  constructor(helperPath) {
-    this.helperPath = helperPath;
+export function resolveBackendSpec(platform = process.platform, env = process.env) {
+  if (env && env.CUA_HELPER_CMD && env.CUA_HELPER_CMD.trim()) {
+    const command = env.CUA_HELPER_CMD.trim();
+    let args = ["--daemon"];
+    if (env.CUA_HELPER_ARGS !== undefined && env.CUA_HELPER_ARGS !== "") {
+      const rawArgs = env.CUA_HELPER_ARGS.trim();
+      if (rawArgs.startsWith("[")) {
+        const parsed = JSON.parse(rawArgs);
+        if (!Array.isArray(parsed)) {
+          throw new Error("CUA_HELPER_ARGS JSON value must be an array of strings.");
+        }
+        args = parsed.map((a) => String(a));
+      } else {
+        args = rawArgs.split(/\s+/).filter(Boolean);
+      }
+    }
+    return { command, args, platform };
+  }
+
+  if (platform === "win32") {
+    return {
+      command: path.join(__dirname, "WinCuaHelper.exe"),
+      args: ["--daemon"],
+      platform: "win32",
+    };
+  }
+
+  if (platform === "linux") {
+    const nativePath = path.join(__dirname, "backends", "linux", "cua-linux-helper");
+    if (fs.existsSync(nativePath)) {
+      return { command: nativePath, args: ["--daemon"], platform: "linux" };
+    }
+    const pyPath = path.join(__dirname, "backends", "linux", "helper.py");
+    if (fs.existsSync(pyPath)) {
+      return { command: "python3", args: [pyPath, "--daemon"], platform: "linux" };
+    }
+    throw new Error(
+      "Linux backend not installed yet. See PROTOCOL.md to implement/install a Linux backend or set CUA_HELPER_CMD."
+    );
+  }
+
+  throw new Error(
+    `Unsupported platform '${platform}'. Set CUA_HELPER_CMD to use a custom backend (see PROTOCOL.md).`
+  );
+}
+
+export class HelperClient {
+  constructor(backendSpecOrResolver = () => resolveBackendSpec()) {
+    this.backendSpecOrResolver = backendSpecOrResolver;
     this.proc = null;
     this.rl = null;
     this.nextId = 1;
@@ -19,15 +65,30 @@ class HelperClient {
     this.closed = false;
   }
 
+  _resolveSpec() {
+    if (typeof this.backendSpecOrResolver === "function") {
+      return this.backendSpecOrResolver();
+    }
+    if (typeof this.backendSpecOrResolver === "string") {
+      return { command: this.backendSpecOrResolver, args: ["--daemon"], platform: process.platform };
+    }
+    return this.backendSpecOrResolver;
+  }
+
   ensureStarted() {
     if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
       return;
     }
 
-    const proc = spawn(this.helperPath, ["--daemon"], {
+    const spec = this._resolveSpec();
+    const spawnOpts = {
       stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
+    };
+    if (process.platform === "win32") {
+      spawnOpts.windowsHide = true;
+    }
+
+    const proc = spawn(spec.command, spec.args || ["--daemon"], spawnOpts);
 
     this.proc = proc;
 
@@ -218,8 +279,27 @@ class HelperClient {
   }
 }
 
-const helper = new HelperClient(HELPER_PATH);
+const helper = new HelperClient(() => resolveBackendSpec());
 let lastCapture = null;
+
+export function applyWindowTarget(payload, args = {}) {
+  const hasWindowId = args.window_id !== undefined && args.window_id !== null && String(args.window_id).trim() !== "";
+  const hasHwnd = args.hwnd !== undefined && args.hwnd !== null;
+  if (hasWindowId) {
+    const wid = String(args.window_id).trim();
+    payload.windowId = wid;
+    if (!hasHwnd && /^\d+$/.test(wid)) {
+      payload.hwnd = Number(wid);
+    }
+  }
+  if (hasHwnd) {
+    payload.hwnd = Number(args.hwnd);
+    if (!hasWindowId) {
+      payload.windowId = String(args.hwnd);
+    }
+  }
+  return payload;
+}
 
 function resolvePoint(x, y, coordinateSpace = "screen") {
   if (typeof x !== "number" || typeof y !== "number" || Number.isNaN(x) || Number.isNaN(y)) {
@@ -285,7 +365,7 @@ const SCREENSHOT_OPTIONS_SCHEMA = {
     },
     draw_cursor: { type: "boolean", default: true, description: "Draw a red/white crosshair marker at the current cursor position." },
     draw_grid: { type: "boolean", default: false, description: "Overlay a coordinate grid labeled with physical screen pixel values." },
-    save_path: { type: "string", description: "Optional file path to save the image. Defaults to %TEMP%\\antigravity-cua\\latest.jpg (or latest.png)." },
+    save_path: { type: "string", description: "Optional file path to save the image. Must stay inside the OS temp 'antigravity-cua' directory." },
   },
   additionalProperties: false,
 };
@@ -306,7 +386,12 @@ const AFTER_ACTION_PROPS = {
   screenshot_options: SCREENSHOT_OPTIONS_SCHEMA,
 };
 
-const TOOLS = [
+const WINDOW_ID_SCHEMA = {
+  oneOf: [{ type: "string" }, { type: "integer" }],
+  description: "Opaque window ID from cua_list_windows (platform-independent; replaces Windows-only hwnd).",
+};
+
+export const TOOLS = [
   {
     name: "cua_screen_info",
     description: "Get monitor layout, virtual desktop bounds, primary screen dimensions, and current cursor position.",
@@ -467,7 +552,7 @@ const TOOLS = [
   },
   {
     name: "cua_list_windows",
-    description: "List visible desktop application windows with hwnd, title, process name, pid, bounds, minimized, and focused status.",
+    description: "List visible desktop application windows with windowId (plus hwnd on Windows), title, process name, pid, bounds, minimized, and focused status.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -476,13 +561,14 @@ const TOOLS = [
   },
   {
     name: "cua_focus_window",
-    description: "Restore (if minimized) and bring a matching visible window to the foreground by hwnd, title substring, or process name substring. Supports optional wait_ms + screenshot_after.",
+    description: "Restore (if minimized) and bring a matching visible window to the foreground by window_id, hwnd, title substring, or process name substring. Supports optional wait_ms + screenshot_after.",
     inputSchema: {
       type: "object",
       properties: {
         title: { type: "string", description: "Case-insensitive window title substring." },
         process: { type: "string", description: "Case-insensitive process name substring." },
-        hwnd: { type: "integer", description: "Exact window handle from cua_list_windows." },
+        window_id: WINDOW_ID_SCHEMA,
+        hwnd: { type: "integer", description: "Legacy Windows handle alias from cua_list_windows." },
         ...AFTER_ACTION_PROPS,
       },
       additionalProperties: false,
@@ -550,6 +636,7 @@ const TOOLS = [
               hold_ms: { type: "integer", minimum: 10, maximum: 5000 },
               title: { type: "string" },
               process: { type: "string" },
+              window_id: WINDOW_ID_SCHEMA,
               hwnd: { type: "integer" },
               ms: { type: "integer", minimum: 0, maximum: 10000 },
               coordinate_space: COORDINATE_SPACE_SCHEMA,
@@ -569,13 +656,14 @@ const TOOLS = [
   {
     name: "cua_ui_tree",
     description:
-      "Inspect a window's native Windows UI Automation (accessibility) tree. Fast (~50-300ms) way to discover exact button/menu/input names, control types, bounds, and center coordinates without relying on image guessing.",
+      "Inspect a window's native OS accessibility tree (Windows UI Automation / Linux AT-SPI2). Fast (~50-300ms) way to discover exact button/menu/input names, control types, bounds, and center coordinates without relying on image guessing.",
     inputSchema: {
       type: "object",
       properties: {
         title: { type: "string", description: "Case-insensitive window title substring." },
         process: { type: "string", description: "Case-insensitive process name substring." },
-        hwnd: { type: "integer", description: "Exact window handle from cua_list_windows." },
+        window_id: WINDOW_ID_SCHEMA,
+        hwnd: { type: "integer", description: "Legacy Windows handle alias from cua_list_windows." },
         query: { type: "string", description: "Optional case-insensitive filter matching element name or automationId." },
         control_type: { type: "string", description: "Optional control type filter (e.g. 'Button', 'Edit', 'MenuItem', 'TabItem', 'Text', 'ListItem')." },
         max_depth: { type: "integer", minimum: 1, maximum: 10, default: 4 },
@@ -589,7 +677,7 @@ const TOOLS = [
   {
     name: "cua_ui_click",
     description:
-      "Find and click a UI element directly by its Windows UI Automation name/automationId and optional control_type (no prior screenshot needed). Supports use_invoke for native InvokePattern and optional wait_ms + screenshot_after.",
+      "Find and click a UI element directly by its native OS accessibility name/automationId and optional control_type (Windows UI Automation / Linux AT-SPI2; no prior screenshot needed). Supports use_invoke (left single-click only) and optional wait_ms + screenshot_after.",
     inputSchema: {
       type: "object",
       properties: {
@@ -598,7 +686,8 @@ const TOOLS = [
         index: { type: "integer", minimum: 0, default: 0, description: "0-based index when multiple elements match." },
         title: { type: "string", description: "Case-insensitive window title substring." },
         process: { type: "string", description: "Case-insensitive process name substring." },
-        hwnd: { type: "integer", description: "Exact window handle from cua_list_windows." },
+        window_id: WINDOW_ID_SCHEMA,
+        hwnd: { type: "integer", description: "Legacy Windows handle alias from cua_list_windows." },
         button: { type: "string", enum: ["left", "right", "middle"], default: "left" },
         clicks: { type: "integer", minimum: 1, maximum: 3, default: 1 },
         use_invoke: { type: "boolean", default: false, description: "Try UI Automation InvokePattern first before falling back to mouse click." },
@@ -613,13 +702,14 @@ const TOOLS = [
   {
     name: "cua_snapshot_text",
     description:
-      "Fast 1-shot text snapshot combining compact visible window list + UI Automation tree (with CacheRequest) for the focused or matching window. Prefer this over cua_screenshot whenever you don't need raw pixels.",
+      "Fast 1-shot text snapshot combining compact visible window list + native OS accessibility tree (Windows UI Automation / Linux AT-SPI2) for the focused or matching window. Prefer this over cua_screenshot whenever you don't need raw pixels.",
     inputSchema: {
       type: "object",
       properties: {
         title: { type: "string", description: "Case-insensitive window title substring." },
         process: { type: "string", description: "Case-insensitive process name substring." },
-        hwnd: { type: "integer", description: "Exact window handle from cua_list_windows." },
+        window_id: WINDOW_ID_SCHEMA,
+        hwnd: { type: "integer", description: "Legacy Windows handle alias from cua_list_windows." },
         query: { type: "string", description: "Optional substring filter matching element name or automationId." },
         control_type: { type: "string", description: "Optional control type filter (e.g. 'Button', 'Edit', 'MenuItem', 'TabItem')." },
         max_depth: { type: "integer", minimum: 1, maximum: 10, default: 4 },
@@ -751,7 +841,7 @@ async function executeSingleAction(name, args = {}, defaultSpace = "screen") {
       const payload = {};
       if (args.title !== undefined) payload.title = args.title;
       if (args.process !== undefined) payload.process = args.process;
-      if (args.hwnd !== undefined) payload.hwnd = args.hwnd;
+      applyWindowTarget(payload, args);
       return helper.call("focus_window", payload);
     }
     case "move": {
@@ -980,7 +1070,7 @@ async function handleToolCall(name, args = {}) {
       const payload = {};
       if (args.title !== undefined) payload.title = args.title;
       if (args.process !== undefined) payload.process = args.process;
-      if (args.hwnd !== undefined) payload.hwnd = args.hwnd;
+      applyWindowTarget(payload, args);
       if (args.query !== undefined) payload.query = args.query;
       if (args.control_type !== undefined) payload.controlType = args.control_type;
       if (args.max_depth !== undefined) payload.maxDepth = args.max_depth;
@@ -1002,7 +1092,7 @@ async function handleToolCall(name, args = {}) {
       if (args.index !== undefined) payload.index = args.index;
       if (args.title !== undefined) payload.title = args.title;
       if (args.process !== undefined) payload.process = args.process;
-      if (args.hwnd !== undefined) payload.hwnd = args.hwnd;
+      applyWindowTarget(payload, args);
       if (args.max_depth !== undefined) payload.maxDepth = args.max_depth;
       if (args.max_nodes !== undefined) payload.maxNodes = args.max_nodes;
       if (args.timeout_ms !== undefined) payload.timeoutMs = args.timeout_ms;
@@ -1014,7 +1104,7 @@ async function handleToolCall(name, args = {}) {
       const payload = {};
       if (args.title !== undefined) payload.title = args.title;
       if (args.process !== undefined) payload.process = args.process;
-      if (args.hwnd !== undefined) payload.hwnd = args.hwnd;
+      applyWindowTarget(payload, args);
       if (args.query !== undefined) payload.query = args.query;
       if (args.control_type !== undefined) payload.controlType = args.control_type;
       if (args.max_depth !== undefined) payload.maxDepth = args.max_depth;
@@ -1056,90 +1146,94 @@ function sendError(id, code, message) {
   sendJson({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
-const inputRl = readline.createInterface({
-  input: process.stdin,
-  crlfDelay: Infinity,
-});
+const isMain = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === __filename;
 
-inputRl.on("line", async (line) => {
-  if (!line || !line.trim()) {
-    return;
-  }
+if (isMain) {
+  const inputRl = readline.createInterface({
+    input: process.stdin,
+    crlfDelay: Infinity,
+  });
 
-  let msg;
-  try {
-    msg = JSON.parse(line);
-  } catch (err) {
-    sendError(null, -32700, `Parse error: ${err.message}`);
-    return;
-  }
-
-  // Notifications have no id — ignore silently.
-  if (msg.id === undefined || msg.id === null) {
-    return;
-  }
-
-  const { id, method, params } = msg;
-
-  try {
-    if (method === "initialize") {
-      const clientVersion = params && typeof params.protocolVersion === "string"
-        ? params.protocolVersion
-        : "2024-11-05";
-      sendResult(id, {
-        protocolVersion: clientVersion,
-        capabilities: {
-          tools: {},
-        },
-        serverInfo: {
-          name: "computer-use",
-          version: "1.2.0",
-        },
-      });
+  inputRl.on("line", async (line) => {
+    if (!line || !line.trim()) {
       return;
     }
 
-    if (method === "ping") {
-      sendResult(id, {});
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch (err) {
+      sendError(null, -32700, `Parse error: ${err.message}`);
       return;
     }
 
-    if (method === "tools/list") {
-      sendResult(id, { tools: TOOLS });
+    // Notifications have no id — ignore silently.
+    if (msg.id === undefined || msg.id === null) {
       return;
     }
 
-    if (method === "tools/call") {
-      const toolName = params && params.name;
-      const toolArgs = (params && params.arguments) || {};
-      try {
-        const result = await handleToolCall(toolName, toolArgs);
-        sendResult(id, result);
-      } catch (toolErr) {
+    const { id, method, params } = msg;
+
+    try {
+      if (method === "initialize") {
+        const clientVersion = params && typeof params.protocolVersion === "string"
+          ? params.protocolVersion
+          : "2024-11-05";
         sendResult(id, {
-          content: [
-            {
-              type: "text",
-              text: `Error: ${toolErr && toolErr.message ? toolErr.message : String(toolErr)}`,
-            },
-          ],
-          isError: true,
+          protocolVersion: clientVersion,
+          capabilities: {
+            tools: {},
+          },
+          serverInfo: {
+            name: "computer-use",
+            version: "1.3.0",
+          },
         });
+        return;
       }
-      return;
+
+      if (method === "ping") {
+        sendResult(id, {});
+        return;
+      }
+
+      if (method === "tools/list") {
+        sendResult(id, { tools: TOOLS });
+        return;
+      }
+
+      if (method === "tools/call") {
+        const toolName = params && params.name;
+        const toolArgs = (params && params.arguments) || {};
+        try {
+          const result = await handleToolCall(toolName, toolArgs);
+          sendResult(id, result);
+        } catch (toolErr) {
+          sendResult(id, {
+            content: [
+              {
+                type: "text",
+                text: `Error: ${toolErr && toolErr.message ? toolErr.message : String(toolErr)}`,
+              },
+            ],
+            isError: true,
+          });
+        }
+        return;
+      }
+
+      sendError(id, -32601, `Method not found: ${method}`);
+    } catch (err) {
+      sendError(id, -32603, err && err.message ? err.message : String(err));
     }
+  });
 
-    sendError(id, -32601, `Method not found: ${method}`);
-  } catch (err) {
-    sendError(id, -32603, err && err.message ? err.message : String(err));
+  function shutdown() {
+    helper.close();
+    process.exit(0);
   }
-});
 
-function shutdown() {
-  helper.close();
-  process.exit(0);
+  inputRl.on("close", shutdown);
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 }
-
-inputRl.on("close", shutdown);
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);

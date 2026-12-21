@@ -21,7 +21,7 @@
 
 - **Language:** JavaScript (Node.js ESM) & C# (.NET Framework 4.x x64)
 - **Libraries:** Zero external libraries — uses built-in Node.js modules, Win32 APIs, `UIAutomationClient`, `System.Drawing`, and `System.Windows.Forms`
-- **Design Pattern:** Persistent stdio JSON-RPC bridge → newline-delimited JSON pipe → native Per-Monitor DPI v2 daemon (`WinCuaHelper.exe`)
+- **Design Pattern:** Platform-independent stdio JSON-RPC bridge → newline-delimited JSON pipe ([PROTOCOL.md](PROTOCOL.md) v1) → pluggable native daemon (`WinCuaHelper.exe` on Windows, `src/backends/linux/` or `CUA_HELPER_CMD` for Linux/custom backends)
 
 ```text
 MCP Client (Antigravity / Claude Desktop / stdio JSON-RPC)
@@ -53,7 +53,15 @@ cd fast-computer-use-mcp
 
 ## 💻 Usage
 
-Copy `mcp_config.example.json` into your MCP client configuration (for example, your Antigravity plugin's `mcp_config.json`) and replace `<PATH_TO_REPO>` with the full path to this repository:
+Copy `mcp_config.example.json` into your MCP client configuration (for example, your Antigravity plugin's `mcp_config.json`) and replace `<PATH_TO_REPO>` with the full path to this repository.
+
+To run a custom or Linux backend (see [PROTOCOL.md](PROTOCOL.md)), set `CUA_HELPER_CMD` (and optionally `CUA_HELPER_ARGS`). For cross-platform window targeting, prefer the opaque `window_id` field (`hwnd` remains as a legacy Windows alias).
+
+### Tests
+```bash
+node --test tests/server.test.mjs
+```
+Runs zero-dependency regression tests using `tests/mock-helper.mjs` (FIFO queue, timeout restart + stale-exit guard + `release_all`, `screenshot_after` error preservation, and `window_id` forwarding) on both Windows and Linux.
 
 ```json
 {
@@ -98,7 +106,8 @@ Copy `mcp_config.example.json` into your MCP client configuration (for example, 
 
 ## 🗺️ Roadmap
 - [x] Windows 10/11 native C# helper + UI Automation + Unicode typing + action batching
-- [ ] Optional Linux backend (X11 / Wayland + AT-SPI accessibility bridge)
+- [x] Platform-independent Backend Daemon Protocol v1 ([PROTOCOL.md](PROTOCOL.md)), `window_id`, `backend_info`, `CUA_HELPER_CMD`, and cross-platform `node:test` suite
+- [ ] Linux backend (`src/backends/linux/` — X11 / Wayland + AT-SPI2 accessibility bridge)
 
 ## 🧑‍💻 Developer & Contributions
 Developed by Kerem Barbaros Karnabat ([@cadakerem](https://github.com/cadakerem)).

@@ -15,7 +15,7 @@ You have direct access to the Windows desktop through the `computer-use` MCP too
   - Use `cua_launch_app` to focus a running app or launch a new one directly (~30–50 ms, zero screenshots).
 - **Read UI as text first:**
   - Use `cua_snapshot_text` to grab both the visible window list AND the focused window's UI Automation tree (accelerated with `CacheRequest`) in one call.
-  - Use `cua_ui_tree` + `cua_ui_click` (`use_invoke: true` first) for buttons, menus, tabs, and inputs instead of guessing coordinates from screenshots.
+  - Use `cua_ui_tree` + `cua_ui_click` (`use_invoke: true` first for left single-clicks) for buttons, menus, tabs, and inputs instead of guessing coordinates from screenshots. Pass opaque `window_id` from `cua_list_windows` when targeting a specific window (`hwnd` is still accepted on Windows).
 - **Only take screenshots for visual/canvas UIs:** Reserve `cua_screenshot` for 3D viewports (Maya, Blender), video thumbnails, or custom-drawn controls absent from UI Automation.
 
 ## Fast Batching & Formats

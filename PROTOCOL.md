@@ -1,0 +1,89 @@
+# Backend Daemon Protocol v1
+
+`src/server.mjs` is a platform-independent MCP (stdio JSON-RPC) bridge. It delegates all OS desktop interactions to a persistent backend daemon speaking **Protocol v1** over UTF-8 newline-delimited JSON pipes.
+
+This separation allows Windows (`src/WinCuaHelper.cs`), Linux (future X11/Wayland + AT-SPI2 backend), and automated regression tests (`tests/mock-helper.mjs`) to share the exact same MCP tool surface.
+
+## 1. Transport & Process Lifecycle
+
+- **Launch arguments:** Backend is spawned with `--daemon` by default.
+- **Encoding:** `stdin` and `stdout` MUST use **UTF-8** with `\n`-delimited JSON lines (one JSON object per line).
+- **Diagnostics:** Free-form logs go to `stderr` only (never `stdout`).
+- **Serialization:** `server.mjs` serializes requests in a FIFO queue and starts each command's timeout timer only when it is written to `stdin`.
+- **Timeout recovery:** On timeout, `server.mjs` kills the stuck daemon, guards stale `line`/`error`/`exit` handlers with process identity checks, and automatically sends `release_all` to the freshly spawned daemon before the next command.
+
+## 2. Envelope Format
+
+**Request (server → daemon):**
+```json
+{ "id": 1, "cmd": "screen_info" }
+```
+
+**Success response (daemon → server):**
+```json
+{ "id": 1, "ok": true, "result": { ... } }
+```
+
+**Error response (daemon → server):**
+```json
+{ "id": 1, "ok": false, "error": "Human-readable message" }
+```
+
+## 3. Pluggable Backend Resolution
+
+`resolveBackendSpec()` in `src/server.mjs` selects a backend in this order:
+
+1. **Explicit override:** `CUA_HELPER_CMD` (optional `CUA_HELPER_ARGS` as a JSON string array or whitespace-separated list; defaults to `["--daemon"]`).
+2. **Windows (`win32`):** `src/WinCuaHelper.exe --daemon`.
+3. **Linux (`linux`):**
+   - `src/backends/linux/cua-linux-helper --daemon` (if present), otherwise
+   - `python3 src/backends/linux/helper.py --daemon` (if present), otherwise
+   - Throws a clear error referencing `PROTOCOL.md` (lazy: `initialize` and `tools/list` still succeed without a backend installed).
+4. **Other platforms:** Throws until `CUA_HELPER_CMD` is configured.
+
+## 4. Platform-Neutral Conventions
+
+- **Opaque window identifiers (`windowId`):** Backends MUST return a string `windowId` for every window (for example `"1442912"` on Windows, `"x11:0x0400001"` on X11, or `"wayland:..."` on Wayland). Backends SHOULD accept `windowId` on `focus_window`, `ui_tree`, `ui_click`, and `snapshot_text`. Numeric `hwnd` is retained solely as a legacy Windows alias.
+- **Coordinates:** Physical/logical virtual-desktop pixels with `(0, 0)` at the primary monitor top-left. Multi-monitor negative coordinates (e.g., monitor to the left of primary) MUST be supported.
+- **Screenshot coordinate mapping:** `screenshot` returns `{ captureRect, imageWidth, imageHeight, scaleX, scaleY }` so `server.mjs` can map `coordinate_space: "image"` back to desktop coordinates.
+- **Canonical key names:** `ctrl`, `alt`, `shift`, `super`/`meta`, `enter`, `esc`, `tab`, `backspace`, `space`, `+` (maps to add key so `ctrl++` does not collide with shifted digits on international layouts such as Turkish Q).
+- **Safe capture path (`savePath`):** Custom `savePath` values MUST be confined to `<OS temp dir>/antigravity-cua/`. Reject paths outside that directory.
+- **Failsafe:** Physical cursor at top-left `(0, 0)` triggers `FAILSAFE_TRIGGERED` at command start and inside long typing/drag/repeat loops. Typing aborts SHOULD report how many characters were already emitted (`typed X/Y characters before abort`).
+- **Safe `release_all`:** Check OS key/button state (e.g. `GetAsyncKeyState` on Windows) before sending `UP` events so unpressed keys or right-clicks are not synthesized spuriously.
+- **Locale-aware matching:** Window title and accessibility query filters SHOULD match Turkish `I/ı/i/İ` correctly (`tr-TR` fallback alongside ordinal ignore-case).
+
+## 5. Command Reference (19 Daemon Commands)
+
+*(Note: `cua_wait` and `cua_batch` orchestration live in `src/server.mjs`.)*
+
+| Command | Purpose / Key Fields |
+| :--- | :--- |
+| `backend_info` | Returns `{ protocolVersion: 1, platform, displayServer, accessibilityEngine, capabilities }` |
+| `screen_info` | Returns `protocolVersion`, `platform`, `displayServer`, `accessibilityEngine`, `primary`, `virtualScreen`, `monitors[]`, `cursor` |
+| `list_windows` | Returns array of `{ windowId, title, process, pid, x, y, width, height, minimized, focused }` (plus optional `hwnd` on Windows) |
+| `focus_window` | Restores and focuses matching window (`windowId` / `hwnd` / `title` / `process`). MUST throw if focus fails. |
+| `screenshot` | Captures primary/monitor/region/window as JPEG or PNG; returns base64 + `captureRect`, `imageWidth`, `imageHeight`, `scaleX`, `scaleY`, `mimeType`, `bytes`, `cursor`, `savedPath` |
+| `mouse_move` | Moves cursor to `{ x, y }` |
+| `mouse_click` | Clicks `{ button, clicks, x?, y?, modifiers? }` |
+| `mouse_down` | Presses and holds `{ button, x?, y? }` |
+| `mouse_up` | Releases `{ button, x?, y? }` |
+| `mouse_drag` | Drags `{ fromX, fromY, toX, toY, button, steps, durationMs, modifiers? }` with loop failsafe |
+| `mouse_scroll` | Scrolls `{ delta, horizontal, x?, y? }` |
+| `type_text` | Types `{ text, intervalMs, pressEnter, mode }` (`auto`/`keys`/`unicode`/`paste`) with loop failsafe |
+| `press_key` | Presses key or combo `{ keys, repeat, holdMs }` with loop failsafe |
+| `ui_tree` | Walks native accessibility tree (`windowId` / `title` / `process` / `query` / `controlType` / `maxDepth` / `maxNodes` / `onlyInteractive` / `timeoutMs`) |
+| `ui_click` | Focuses target window (if coordinate click or minimized), finds element, optionally runs native invoke when `useInvoke && button === "left" && clicks === 1`, else clicks center |
+| `snapshot_text` | 1-shot compact window list + accessibility tree for target/focused window (`targetWindowId`, `windows[]`, `elements[]`, `elapsedMs`) |
+| `open_url` | Opens `http://` or `https://` URL in default browser |
+| `launch_app` | Focuses running app or launches executable (`app`, `args?`, `focusIfRunning`) |
+| `release_all` | Releases only currently held modifier keys and mouse buttons; returns `{ released: true, releasedKeys[], releasedButtons[] }` |
+
+## 6. Linux Backend Implementation Notes
+
+When implementing `src/backends/linux/`:
+
+- **Display server detection:** Report `"x11"` or `"wayland"` in `backend_info.displayServer`.
+- **Accessibility:** Prefer **AT-SPI2** (D-Bus) and report `"at-spi2"` in `accessibilityEngine` (report `capabilities.uiTree` / `capabilities.uiInvoke` honestly if unavailable).
+- **X11 backend:** `EWMH`/`XTest`/`xrandr`/`xdotool` (or direct Xlib/XCB) for windows, multi-monitor layout, input injection, and fast capture.
+- **Wayland backend:** `xdg-desktop-portal` (`RemoteDesktop` / `ScreenCast`) or compositor-specific tools (`ydotool`, `grim`, `wtype`) — handle permission prompts cleanly and expose unavailable features via `capabilities`.
+- **Cross-platform testing:** Run `node --test tests/server.test.mjs` against `tests/mock-helper.mjs` on both Windows and Linux CI without needing a live desktop.
