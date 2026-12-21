@@ -26,25 +26,35 @@ rl.on("line", (line) => {
 
   const respond = () => {
     switch (cmd) {
-      case "backend_info":
+      case "backend_info": {
+        const disabled = new Set(
+          (process.env.MOCK_DISABLE_CAPS || "")
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        );
+        const protocolVersion = process.env.MOCK_PROTOCOL_VERSION
+          ? Number(process.env.MOCK_PROTOCOL_VERSION)
+          : 1;
         return reply(id, true, {
-          protocolVersion: 1,
+          protocolVersion,
           platform: "mock",
           displayServer: "mock",
           accessibilityEngine: "mock",
           capabilities: {
-            screenshot: true,
-            uiTree: true,
-            uiInvoke: true,
-            unicodeTyping: true,
-            clipboardPaste: true,
-            mouseDrag: true,
-            openUrl: true,
-            launchApp: true,
-            failsafe: true,
-            releaseAll: true,
+            screenshot: !disabled.has("screenshot"),
+            uiTree: !disabled.has("uiTree"),
+            uiInvoke: !disabled.has("uiInvoke"),
+            unicodeTyping: !disabled.has("unicodeTyping"),
+            clipboardPaste: !disabled.has("clipboardPaste"),
+            mouseDrag: !disabled.has("mouseDrag"),
+            openUrl: !disabled.has("openUrl"),
+            launchApp: !disabled.has("launchApp"),
+            failsafe: !disabled.has("failsafe"),
+            releaseAll: !disabled.has("releaseAll"),
           },
         });
+      }
       case "screen_info":
         return reply(id, true, {
           protocolVersion: 1,

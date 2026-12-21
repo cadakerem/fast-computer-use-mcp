@@ -53,6 +53,20 @@ export function resolveBackendSpec(platform = process.platform, env = process.en
   );
 }
 
+const SUPPORTED_PROTOCOL_VERSION = 1;
+
+function safeRealpath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+export function isMainEntry(argv1 = process.argv[1], selfFile = __filename) {
+  return Boolean(argv1) && safeRealpath(argv1) === safeRealpath(selfFile);
+}
+
 export class HelperClient {
   constructor(backendSpecOrResolver = () => resolveBackendSpec()) {
     this.backendSpecOrResolver = backendSpecOrResolver;
@@ -62,6 +76,8 @@ export class HelperClient {
     this.pending = new Map();
     this.queue = Promise.resolve();
     this.needsReleaseAll = false;
+    this.backendInfo = null;
+    this.verifiedProc = null;
     this.closed = false;
   }
 
@@ -142,6 +158,8 @@ export class HelperClient {
       }
       this.rejectAll(new Error(`Helper process error: ${err.message}`));
       this.proc = null;
+      this.backendInfo = null;
+      this.verifiedProc = null;
     });
 
     proc.on("exit", (code, signal) => {
@@ -150,6 +168,8 @@ export class HelperClient {
       }
       this.rejectAll(new Error(`Helper exited (code=${code}, signal=${signal}).`));
       this.proc = null;
+      this.backendInfo = null;
+      this.verifiedProc = null;
     });
   }
 
@@ -186,6 +206,8 @@ export class HelperClient {
     const oldRl = this.rl;
     this.proc = null;
     this.rl = null;
+    this.backendInfo = null;
+    this.verifiedProc = null;
     if (oldRl) {
       try {
         oldRl.close();
@@ -237,6 +259,31 @@ export class HelperClient {
     });
   }
 
+  async _ensureBackendVerified() {
+    this.ensureStarted();
+    if (this.verifiedProc === this.proc && this.backendInfo) {
+      return this.backendInfo;
+    }
+    const info = await this._sendNow("backend_info", {}, 5000);
+    if (!info || info.protocolVersion !== SUPPORTED_PROTOCOL_VERSION) {
+      const got = info && info.protocolVersion;
+      this.killProc();
+      throw new Error(
+        `Incompatible backend protocolVersion: expected ${SUPPORTED_PROTOCOL_VERSION}, got ${got}`
+      );
+    }
+    this.backendInfo = info;
+    this.verifiedProc = this.proc;
+    return info;
+  }
+
+  async getBackendInfo() {
+    if (this.proc && this.verifiedProc === this.proc && this.backendInfo) {
+      return this.backendInfo;
+    }
+    return this.call("backend_info", {}, 5000);
+  }
+
   call(cmd, params = {}, timeoutMs = undefined) {
     if (this.closed) {
       return Promise.reject(new Error("Helper client is closed."));
@@ -252,6 +299,13 @@ export class HelperClient {
           await this._sendNow("release_all", {}, 5000);
         } catch {}
       }
+      if (cmd === "backend_info") {
+        const info = await this._ensureBackendVerified();
+        return info;
+      }
+      if (cmd !== "release_all") {
+        await this._ensureBackendVerified();
+      }
       return this._sendNow(cmd, params, timeoutMs);
     });
     this.queue = run.catch(() => {});
@@ -260,6 +314,8 @@ export class HelperClient {
 
   close() {
     this.closed = true;
+    this.backendInfo = null;
+    this.verifiedProc = null;
     this.rejectAll(new Error("Server shutting down."));
     if (this.rl) {
       try {
@@ -282,13 +338,23 @@ export class HelperClient {
 const helper = new HelperClient(() => resolveBackendSpec());
 let lastCapture = null;
 
-export function applyWindowTarget(payload, args = {}) {
+async function assertCapability(capName, detail = "") {
+  const info = await helper.getBackendInfo();
+  const caps = info && info.capabilities;
+  if (caps && caps[capName] === false) {
+    throw new Error(
+      `Backend does not support ${capName}${detail ? ` (${detail})` : ""}.`
+    );
+  }
+}
+
+export function applyWindowTarget(payload, args = {}, platform = process.platform) {
   const hasWindowId = args.window_id !== undefined && args.window_id !== null && String(args.window_id).trim() !== "";
   const hasHwnd = args.hwnd !== undefined && args.hwnd !== null;
   if (hasWindowId) {
     const wid = String(args.window_id).trim();
     payload.windowId = wid;
-    if (!hasHwnd && /^\d+$/.test(wid)) {
+    if (!hasHwnd && platform === "win32" && /^\d+$/.test(wid)) {
       payload.hwnd = Number(wid);
     }
   }
@@ -940,6 +1006,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "cua_screenshot": {
+      await assertCapability("screenshot");
       const shot = await captureScreenshot(args);
       return {
         content: [
@@ -973,6 +1040,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "cua_mouse_drag": {
+      await assertCapability("mouseDrag");
       const res = await executeSingleAction("drag", args);
       return maybeAppendScreenshot(res, args);
     }
@@ -983,6 +1051,9 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "cua_type_text": {
+      if ((args.mode || "auto") === "paste") {
+        await assertCapability("clipboardPaste");
+      }
       const res = await executeSingleAction("type", args);
       return maybeAppendScreenshot(res, args);
     }
@@ -1067,6 +1138,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "cua_ui_tree": {
+      await assertCapability("uiTree");
       const payload = {};
       if (args.title !== undefined) payload.title = args.title;
       if (args.process !== undefined) payload.process = args.process;
@@ -1082,6 +1154,10 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "cua_ui_click": {
+      await assertCapability("uiTree");
+      if (args.use_invoke) {
+        await assertCapability("uiInvoke", "set use_invoke: false");
+      }
       const payload = {
         button: args.button || "left",
         clicks: args.clicks !== undefined ? args.clicks : 1,
@@ -1101,6 +1177,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "cua_snapshot_text": {
+      await assertCapability("uiTree");
       const payload = {};
       if (args.title !== undefined) payload.title = args.title;
       if (args.process !== undefined) payload.process = args.process;
@@ -1115,11 +1192,13 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "cua_open_url": {
+      await assertCapability("openUrl");
       const res = await helper.call("open_url", { url: args.url });
       return jsonText(res);
     }
 
     case "cua_launch_app": {
+      await assertCapability("launchApp");
       const payload = {
         app: args.app,
         focusIfRunning: args.focus_if_running !== undefined ? Boolean(args.focus_if_running) : true,
@@ -1146,9 +1225,7 @@ function sendError(id, code, message) {
   sendJson({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
-const isMain = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === __filename;
-
-if (isMain) {
+if (isMainEntry()) {
   const inputRl = readline.createInterface({
     input: process.stdin,
     crlfDelay: Infinity,

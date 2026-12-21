@@ -10,6 +10,7 @@ This separation allows Windows (`src/WinCuaHelper.cs`), Linux (future X11/Waylan
 - **Encoding:** `stdin` and `stdout` MUST use **UTF-8** with `\n`-delimited JSON lines (one JSON object per line).
 - **Diagnostics:** Free-form logs go to `stderr` only (never `stdout`).
 - **Serialization:** `server.mjs` serializes requests in a FIFO queue and starts each command's timeout timer only when it is written to `stdin`.
+- **Protocol handshake & capabilities:** On every newly started backend process, `server.mjs` calls `backend_info` once and requires `protocolVersion === 1` (killing incompatible daemons with a clear error). Before running gated tools (`screenshot`, `uiTree`, `uiInvoke`, `mouseDrag`, `openUrl`, `launchApp`, `clipboardPaste`), `server.mjs` checks `capabilities.<feature>` and rejects calls when explicitly `false`.
 - **Timeout recovery:** On timeout, `server.mjs` kills the stuck daemon, guards stale `line`/`error`/`exit` handlers with process identity checks, and automatically sends `release_all` to the freshly spawned daemon before the next command.
 
 ## 2. Envelope Format
@@ -43,14 +44,14 @@ This separation allows Windows (`src/WinCuaHelper.cs`), Linux (future X11/Waylan
 
 ## 4. Platform-Neutral Conventions
 
-- **Opaque window identifiers (`windowId`):** Backends MUST return a string `windowId` for every window (for example `"1442912"` on Windows, `"x11:0x0400001"` on X11, or `"wayland:..."` on Wayland). Backends SHOULD accept `windowId` on `focus_window`, `ui_tree`, `ui_click`, and `snapshot_text`. Numeric `hwnd` is retained solely as a legacy Windows alias.
+- **Opaque window identifiers (`windowId`):** Backends MUST return a string `windowId` for every window (for example `"1442912"` on Windows, `"x11:0x0400001"` on X11, or `"wayland:..."` on Wayland). Backends SHOULD accept `windowId` on `focus_window`, `ui_tree`, `ui_click`, and `snapshot_text`. Linux and other non-Windows backends MUST read `windowId` only and MUST NOT expect `hwnd`, even when X11 window IDs are numeric; `server.mjs` only mirrors numeric `window_id` values to `hwnd` on `win32`.
 - **Coordinates:** Physical/logical virtual-desktop pixels with `(0, 0)` at the primary monitor top-left. Multi-monitor negative coordinates (e.g., monitor to the left of primary) MUST be supported.
 - **Screenshot coordinate mapping:** `screenshot` returns `{ captureRect, imageWidth, imageHeight, scaleX, scaleY }` so `server.mjs` can map `coordinate_space: "image"` back to desktop coordinates.
 - **Canonical key names:** `ctrl`, `alt`, `shift`, `super`/`meta`, `enter`, `esc`, `tab`, `backspace`, `space`, `+` (maps to add key so `ctrl++` does not collide with shifted digits on international layouts such as Turkish Q).
-- **Safe capture path (`savePath`):** Custom `savePath` values MUST be confined to `<OS temp dir>/antigravity-cua/`. Reject paths outside that directory.
-- **Failsafe:** Physical cursor at top-left `(0, 0)` triggers `FAILSAFE_TRIGGERED` at command start and inside long typing/drag/repeat loops. Typing aborts SHOULD report how many characters were already emitted (`typed X/Y characters before abort`).
+- **Safe capture path (`savePath`):** Custom `savePath` values MUST be confined to `<OS temp dir>/antigravity-cua/` (on Linux, `$TMPDIR/antigravity-cua/` or `/tmp/antigravity-cua/`). Backends MUST resolve symlinks (`realpath` / `Path.GetFullPath` + target check) before writing and reject paths outside that directory.
+- **Failsafe:** Physical cursor at top-left `(0, 0)` triggers `FAILSAFE_TRIGGERED` at command start and inside long typing/drag/repeat loops. Typing aborts SHOULD report how many characters were already emitted (`typed X/Y characters before abort`). On Wayland (where global cursor polling is unavailable), backends SHOULD set `capabilities.failsafe = false` or implement a compositor-level emergency stop hotkey (e.g., long-press `Esc`).
 - **Safe `release_all`:** Check OS key/button state (e.g. `GetAsyncKeyState` on Windows) before sending `UP` events so unpressed keys or right-clicks are not synthesized spuriously.
-- **Locale-aware matching:** Window title and accessibility query filters SHOULD match Turkish `I/ı/i/İ` correctly (`tr-TR` fallback alongside ordinal ignore-case).
+- **Locale-aware matching:** Window title and accessibility query filters SHOULD match Turkish `I/ı/i/İ` correctly (`tr-TR` fallback alongside ordinal ignore-case). Required test vectors for all backends: `IŞIK` ↔ `Işık`, `indir` ↔ `İndir`, and `KÜÇÜLT` ↔ `Küçült`.
 
 ## 5. Command Reference (19 Daemon Commands)
 
