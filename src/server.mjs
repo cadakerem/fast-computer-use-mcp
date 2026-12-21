@@ -1,0 +1,1045 @@
+import { spawn } from "node:child_process";
+import readline from "node:readline";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const HELPER_PATH = path.join(__dirname, "WinCuaHelper.exe");
+
+class HelperClient {
+  constructor(helperPath) {
+    this.helperPath = helperPath;
+    this.proc = null;
+    this.rl = null;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.closed = false;
+  }
+
+  ensureStarted() {
+    if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
+      return;
+    }
+
+    const proc = spawn(this.helperPath, ["--daemon"], {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    this.proc = proc;
+
+    const rl = readline.createInterface({
+      input: proc.stdout,
+      crlfDelay: Infinity,
+    });
+    this.rl = rl;
+
+    rl.on("line", (line) => {
+      if (!line || !line.trim()) {
+        return;
+      }
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch (err) {
+        process.stderr.write(`[computer-use] Invalid JSON from helper: ${line}\n`);
+        return;
+      }
+      const id = msg.id;
+      if (id !== undefined && id !== null && this.pending.has(id)) {
+        const entry = this.pending.get(id);
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        if (msg.ok) {
+          entry.resolve(msg.result);
+        } else {
+          entry.reject(new Error(msg.error || "Helper command failed."));
+        }
+      }
+    });
+
+    proc.stderr.on("data", (chunk) => {
+      process.stderr.write(`[computer-use][helper] ${chunk.toString("utf8")}`);
+    });
+
+    proc.on("error", (err) => {
+      this.rejectAll(new Error(`Helper process error: ${err.message}`));
+      this.proc = null;
+    });
+
+    proc.on("exit", (code, signal) => {
+      this.rejectAll(new Error(`Helper exited (code=${code}, signal=${signal}).`));
+      this.proc = null;
+    });
+  }
+
+  rejectAll(err) {
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  call(cmd, params = {}, timeoutMs = 20000) {
+    if (this.closed) {
+      return Promise.reject(new Error("Helper client is closed."));
+    }
+    this.ensureStarted();
+
+    const id = this.nextId++;
+    const payload = JSON.stringify({ id, cmd, ...params });
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          reject(new Error(`Helper command '${cmd}' timed out after ${timeoutMs}ms.`));
+        }
+      }, timeoutMs);
+
+      this.pending.set(id, { resolve, reject, timer });
+
+      try {
+        this.proc.stdin.write(payload + "\n", "utf8");
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  close() {
+    this.closed = true;
+    this.rejectAll(new Error("Server shutting down."));
+    if (this.rl) {
+      try {
+        this.rl.close();
+      } catch {}
+      this.rl = null;
+    }
+    if (this.proc) {
+      try {
+        this.proc.stdin.end();
+      } catch {}
+      try {
+        this.proc.kill();
+      } catch {}
+      this.proc = null;
+    }
+  }
+}
+
+const helper = new HelperClient(HELPER_PATH);
+let lastCapture = null;
+
+function resolvePoint(x, y, coordinateSpace = "screen") {
+  if (typeof x !== "number" || typeof y !== "number" || Number.isNaN(x) || Number.isNaN(y)) {
+    throw new Error("Coordinates x and y must be valid numbers.");
+  }
+  if (coordinateSpace === "image") {
+    if (!lastCapture) {
+      throw new Error("No previous screenshot found. Take a screenshot with cua_screenshot before using coordinate_space='image'.");
+    }
+    return {
+      x: Math.round(lastCapture.x + x * lastCapture.scaleX),
+      y: Math.round(lastCapture.y + y * lastCapture.scaleY),
+    };
+  }
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+  };
+}
+
+const COORDINATE_SPACE_SCHEMA = {
+  type: "string",
+  enum: ["screen", "image"],
+  default: "screen",
+  description:
+    "Use 'screen' for physical desktop pixels (default), or 'image' for pixel coordinates inside the most recent cua_screenshot image (auto-mapped back to desktop coordinates).",
+};
+
+const SCREENSHOT_OPTIONS_SCHEMA = {
+  type: "object",
+  description: "Optional capture options when capturing a screenshot.",
+  properties: {
+    monitor: { type: "integer", description: "Optional 0-based monitor index." },
+    region: {
+      type: "object",
+      description: "Optional capture region in physical screen pixels.",
+      properties: {
+        x: { type: "integer" },
+        y: { type: "integer" },
+        width: { type: "integer" },
+        height: { type: "integer" },
+      },
+      required: ["x", "y", "width", "height"],
+    },
+    window_title: { type: "string", description: "Optional case-insensitive substring of a window title to capture." },
+    max_width: {
+      type: "integer",
+      default: 1024,
+      description: "Downscale image width to at most this many pixels (0 = native 1:1 resolution). Default 1024.",
+    },
+    format: {
+      type: "string",
+      enum: ["jpeg", "png"],
+      default: "jpeg",
+      description: "Image format: 'jpeg' (fast, small, default) or 'png' (lossless, best for tiny icons/text).",
+    },
+    quality: {
+      type: "integer",
+      minimum: 10,
+      maximum: 100,
+      default: 78,
+      description: "JPEG quality (10-100). Ignored for PNG. Default 78.",
+    },
+    draw_cursor: { type: "boolean", default: true, description: "Draw a red/white crosshair marker at the current cursor position." },
+    draw_grid: { type: "boolean", default: false, description: "Overlay a coordinate grid labeled with physical screen pixel values." },
+    save_path: { type: "string", description: "Optional file path to save the image. Defaults to %TEMP%\\antigravity-cua\\latest.jpg (or latest.png)." },
+  },
+  additionalProperties: false,
+};
+
+const AFTER_ACTION_PROPS = {
+  wait_ms: {
+    type: "integer",
+    minimum: 0,
+    maximum: 10000,
+    default: 0,
+    description: "Optional delay in ms after the action (useful before screenshot_after).",
+  },
+  screenshot_after: {
+    type: "boolean",
+    default: false,
+    description: "If true, captures and returns a screenshot right after this action so you save an entire LLM turn.",
+  },
+  screenshot_options: SCREENSHOT_OPTIONS_SCHEMA,
+};
+
+const TOOLS = [
+  {
+    name: "cua_screen_info",
+    description: "Get monitor layout, virtual desktop bounds, primary screen dimensions, and current cursor position.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_screenshot",
+    description:
+      "Capture a screenshot (fast JPEG by default at max_width 1024, or lossless PNG) of the primary screen, a monitor, a window title, or a cropped region. Returns image + metadata (captureRect, imageWidth, imageHeight, scaleX, scaleY, mimeType, bytes, cursor, savedPath).",
+    inputSchema: {
+      type: "object",
+      properties: SCREENSHOT_OPTIONS_SCHEMA.properties,
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_mouse_move",
+    description: "Move the mouse cursor to (x, y).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        x: { type: "number" },
+        y: { type: "number" },
+        coordinate_space: COORDINATE_SPACE_SCHEMA,
+      },
+      required: ["x", "y"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_mouse_click",
+    description: "Click the mouse button at optional (x, y) or current cursor position. Supports single/double/triple clicks, modifiers, and optional wait_ms + screenshot_after.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        x: { type: "number" },
+        y: { type: "number" },
+        button: { type: "string", enum: ["left", "right", "middle"], default: "left" },
+        clicks: { type: "integer", minimum: 1, maximum: 3, default: 1 },
+        modifiers: { type: "array", items: { type: "string" }, description: "Optional modifier keys held during click (e.g. ['alt'], ['ctrl', 'shift'])." },
+        coordinate_space: COORDINATE_SPACE_SCHEMA,
+        ...AFTER_ACTION_PROPS,
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_mouse_down",
+    description: "Press and hold a mouse button at optional (x, y) or current cursor position.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        x: { type: "number" },
+        y: { type: "number" },
+        button: { type: "string", enum: ["left", "right", "middle"], default: "left" },
+        coordinate_space: COORDINATE_SPACE_SCHEMA,
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_mouse_up",
+    description: "Release a mouse button at optional (x, y) or current cursor position.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        x: { type: "number" },
+        y: { type: "number" },
+        button: { type: "string", enum: ["left", "right", "middle"], default: "left" },
+        coordinate_space: COORDINATE_SPACE_SCHEMA,
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_mouse_drag",
+    description: "Drag from (from_x, from_y) to (to_x, to_y) with optional modifier keys (e.g. ['alt'] for Maya viewport orbit/pan/zoom) and optional wait_ms + screenshot_after.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        from_x: { type: "number" },
+        from_y: { type: "number" },
+        to_x: { type: "number" },
+        to_y: { type: "number" },
+        button: { type: "string", enum: ["left", "right", "middle"], default: "left" },
+        modifiers: { type: "array", items: { type: "string" }, description: "Optional modifier keys held during drag (e.g. ['alt'])." },
+        steps: { type: "integer", minimum: 1, maximum: 200, default: 15 },
+        duration_ms: { type: "integer", minimum: 0, maximum: 5000, default: 300 },
+        coordinate_space: COORDINATE_SPACE_SCHEMA,
+        ...AFTER_ACTION_PROPS,
+      },
+      required: ["from_x", "from_y", "to_x", "to_y"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_mouse_scroll",
+    description: "Scroll the mouse wheel vertically (default) or horizontally. Positive delta scrolls up/right; negative scrolls down/left. Supports optional wait_ms + screenshot_after.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        delta: { type: "integer", description: "Number of wheel ticks (positive = up/right, negative = down/left)." },
+        x: { type: "number" },
+        y: { type: "number" },
+        horizontal: { type: "boolean", default: false },
+        coordinate_space: COORDINATE_SPACE_SCHEMA,
+        ...AFTER_ACTION_PROPS,
+      },
+      required: ["delta"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_type_text",
+    description: "Type Unicode text into the focused control (supports Turkish characters ç, ğ, ı, İ, ö, ş, ü). Supports optional wait_ms + screenshot_after.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string" },
+        interval_ms: { type: "integer", minimum: 0, maximum: 500, default: 5 },
+        press_enter: { type: "boolean", default: false },
+        mode: {
+          type: "string",
+          enum: ["auto", "keys", "unicode", "paste"],
+          default: "auto",
+          description: "Typing strategy: 'auto'/'keys' (layout-aware hardware keys + split Unicode fallback), 'unicode' (split KEYEVENTF_UNICODE), or 'paste' (clipboard Ctrl+V with restore).",
+        },
+        ...AFTER_ACTION_PROPS,
+      },
+      required: ["text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_press_key",
+    description: "Press a key or hotkey combination (e.g. 'enter', 'esc', 'ctrl+s', 'ctrl+shift+p', 'alt+tab', or ['ctrl', 'a']). Supports hold_ms for holding keys down and optional wait_ms + screenshot_after.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        keys: {
+          oneOf: [
+            { type: "string" },
+            { type: "array", items: { type: "string" } },
+          ],
+          description: "Key or '+' separated combo like 'ctrl+s', or array of key names.",
+        },
+        repeat: { type: "integer", minimum: 1, maximum: 50, default: 1 },
+        hold_ms: { type: "integer", minimum: 10, maximum: 5000, default: 15, description: "How long to hold the key(s) down in milliseconds." },
+        ...AFTER_ACTION_PROPS,
+      },
+      required: ["keys"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_list_windows",
+    description: "List visible desktop application windows with hwnd, title, process name, pid, bounds, minimized, and focused status.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_focus_window",
+    description: "Restore (if minimized) and bring a matching visible window to the foreground by hwnd, title substring, or process name substring. Supports optional wait_ms + screenshot_after.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Case-insensitive window title substring." },
+        process: { type: "string", description: "Case-insensitive process name substring." },
+        hwnd: { type: "integer", description: "Exact window handle from cua_list_windows." },
+        ...AFTER_ACTION_PROPS,
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_wait",
+    description: "Pause briefly (0 to 10000 ms) to let a UI transition, dialog, or render settle before taking the next screenshot.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ms: { type: "integer", minimum: 0, maximum: 10000, default: 500 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_batch",
+    description:
+      "Execute up to 25 desktop actions sequentially in a single MCP call (focus_window, move, click, down, up, drag, scroll, type, key, wait) and optionally capture a final screenshot. Greatly reduces round-trips.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        actions: {
+          type: "array",
+          minItems: 1,
+          maxItems: 25,
+          description: "Ordered list of action objects, each with an 'action' field.",
+          items: {
+            type: "object",
+            properties: {
+              action: {
+                type: "string",
+                enum: ["focus_window", "move", "click", "down", "up", "drag", "scroll", "type", "key", "wait"],
+              },
+              x: { type: "number" },
+              y: { type: "number" },
+              from_x: { type: "number" },
+              from_y: { type: "number" },
+              to_x: { type: "number" },
+              to_y: { type: "number" },
+              button: { type: "string", enum: ["left", "right", "middle"] },
+              clicks: { type: "integer", minimum: 1, maximum: 3 },
+              modifiers: { type: "array", items: { type: "string" } },
+              steps: { type: "integer", minimum: 1, maximum: 200 },
+              duration_ms: { type: "integer", minimum: 0, maximum: 5000 },
+              delta: { type: "integer" },
+              horizontal: { type: "boolean" },
+              text: { type: "string" },
+              interval_ms: { type: "integer", minimum: 0, maximum: 500 },
+              press_enter: { type: "boolean" },
+              mode: {
+                type: "string",
+                enum: ["auto", "keys", "unicode", "paste"],
+                default: "auto",
+                description: "Typing strategy: 'auto'/'keys' (layout-aware hardware keys + split Unicode fallback), 'unicode' (split KEYEVENTF_UNICODE), or 'paste' (clipboard Ctrl+V with restore).",
+              },
+              keys: {
+                oneOf: [
+                  { type: "string" },
+                  { type: "array", items: { type: "string" } },
+                ],
+              },
+              repeat: { type: "integer", minimum: 1, maximum: 50 },
+              hold_ms: { type: "integer", minimum: 10, maximum: 5000 },
+              title: { type: "string" },
+              process: { type: "string" },
+              hwnd: { type: "integer" },
+              ms: { type: "integer", minimum: 0, maximum: 10000 },
+              coordinate_space: COORDINATE_SPACE_SCHEMA,
+            },
+            required: ["action"],
+          },
+        },
+        coordinate_space: COORDINATE_SPACE_SCHEMA,
+        stop_on_error: { type: "boolean", default: true },
+        screenshot_after: { type: "boolean", default: true },
+        screenshot_options: SCREENSHOT_OPTIONS_SCHEMA,
+      },
+      required: ["actions"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_ui_tree",
+    description:
+      "Inspect a window's native Windows UI Automation (accessibility) tree. Fast (~50-300ms) way to discover exact button/menu/input names, control types, bounds, and center coordinates without relying on image guessing.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Case-insensitive window title substring." },
+        process: { type: "string", description: "Case-insensitive process name substring." },
+        hwnd: { type: "integer", description: "Exact window handle from cua_list_windows." },
+        query: { type: "string", description: "Optional case-insensitive filter matching element name or automationId." },
+        control_type: { type: "string", description: "Optional control type filter (e.g. 'Button', 'Edit', 'MenuItem', 'TabItem', 'Text', 'ListItem')." },
+        max_depth: { type: "integer", minimum: 1, maximum: 10, default: 4 },
+        max_nodes: { type: "integer", minimum: 1, maximum: 400, default: 120 },
+        only_interactive: { type: "boolean", default: true, description: "Skip offscreen/zero-size/unnamed container nodes." },
+        timeout_ms: { type: "integer", minimum: 100, maximum: 5000, default: 2000 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_ui_click",
+    description:
+      "Find and click a UI element directly by its Windows UI Automation name/automationId and optional control_type (no prior screenshot needed). Supports use_invoke for native InvokePattern and optional wait_ms + screenshot_after.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Case-insensitive substring matching element name or automationId." },
+        control_type: { type: "string", description: "Optional control type filter (e.g. 'Button', 'MenuItem', 'Edit')." },
+        index: { type: "integer", minimum: 0, default: 0, description: "0-based index when multiple elements match." },
+        title: { type: "string", description: "Case-insensitive window title substring." },
+        process: { type: "string", description: "Case-insensitive process name substring." },
+        hwnd: { type: "integer", description: "Exact window handle from cua_list_windows." },
+        button: { type: "string", enum: ["left", "right", "middle"], default: "left" },
+        clicks: { type: "integer", minimum: 1, maximum: 3, default: 1 },
+        use_invoke: { type: "boolean", default: false, description: "Try UI Automation InvokePattern first before falling back to mouse click." },
+        max_depth: { type: "integer", minimum: 1, maximum: 10, default: 6 },
+        max_nodes: { type: "integer", minimum: 1, maximum: 400, default: 200 },
+        timeout_ms: { type: "integer", minimum: 100, maximum: 5000, default: 2500 },
+        ...AFTER_ACTION_PROPS,
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_snapshot_text",
+    description:
+      "Fast 1-shot text snapshot combining compact visible window list + UI Automation tree (with CacheRequest) for the focused or matching window. Prefer this over cua_screenshot whenever you don't need raw pixels.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Case-insensitive window title substring." },
+        process: { type: "string", description: "Case-insensitive process name substring." },
+        hwnd: { type: "integer", description: "Exact window handle from cua_list_windows." },
+        query: { type: "string", description: "Optional substring filter matching element name or automationId." },
+        control_type: { type: "string", description: "Optional control type filter (e.g. 'Button', 'Edit', 'MenuItem', 'TabItem')." },
+        max_depth: { type: "integer", minimum: 1, maximum: 10, default: 4 },
+        max_nodes: { type: "integer", minimum: 1, maximum: 400, default: 80 },
+        timeout_ms: { type: "integer", minimum: 100, maximum: 5000, default: 1200 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_open_url",
+    description:
+      "Open an http:// or https:// URL directly in the default browser in one instant call (no Win+R, no address-bar clicking, no screenshot needed).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "URL starting with http:// or https://." },
+      },
+      required: ["url"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cua_launch_app",
+    description:
+      "Focus an already-running desktop app (by process/title match) or launch it directly in one instant call (no Win+R or Start menu needed).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        app: { type: "string", description: "Executable name, alias, or path (e.g. 'notepad', 'chrome', 'spotify', 'calc', 'explorer')." },
+        args: { type: "string", description: "Optional command-line arguments when launching." },
+        focus_if_running: { type: "boolean", default: true, description: "If true, focuses an existing matching window instead of launching a new instance." },
+      },
+      required: ["app"],
+      additionalProperties: false,
+    },
+  },
+];
+
+function jsonText(obj) {
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(obj, null, 2),
+      },
+    ],
+  };
+}
+
+async function captureScreenshot(opts = {}) {
+  const payload = {
+    maxWidth: opts.max_width !== undefined ? opts.max_width : 1024,
+    format: opts.format || "jpeg",
+    quality: opts.quality !== undefined ? opts.quality : 78,
+    drawCursor: opts.draw_cursor !== undefined ? opts.draw_cursor : true,
+    drawGrid: opts.draw_grid !== undefined ? opts.draw_grid : false,
+  };
+  if (opts.monitor !== undefined) payload.monitor = opts.monitor;
+  if (opts.region !== undefined) payload.region = opts.region;
+  if (opts.window_title !== undefined) payload.windowTitle = opts.window_title;
+  if (opts.save_path !== undefined) payload.savePath = opts.save_path;
+
+  const res = await helper.call("screenshot", payload);
+  lastCapture = {
+    x: res.captureRect.x,
+    y: res.captureRect.y,
+    width: res.captureRect.width,
+    height: res.captureRect.height,
+    imageWidth: res.imageWidth,
+    imageHeight: res.imageHeight,
+    scaleX: res.scaleX,
+    scaleY: res.scaleY,
+  };
+
+  const meta = {
+    captureRect: res.captureRect,
+    imageWidth: res.imageWidth,
+    imageHeight: res.imageHeight,
+    scaleX: Number(res.scaleX.toFixed(4)),
+    scaleY: Number(res.scaleY.toFixed(4)),
+    mimeType: res.mimeType || "image/jpeg",
+    bytes: res.bytes,
+    cursor: res.cursor,
+    savedPath: res.savedPath,
+  };
+
+  return {
+    imageBlock: {
+      type: "image",
+      data: res.base64,
+      mimeType: meta.mimeType,
+    },
+    meta,
+  };
+}
+
+async function maybeAppendScreenshot(actionResult, args = {}) {
+  const waitMs = args.wait_ms !== undefined ? Math.max(0, Math.min(10000, Number(args.wait_ms))) : 0;
+  if (waitMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+  if (!args.screenshot_after) {
+    return jsonText(actionResult);
+  }
+  const shot = await captureScreenshot(args.screenshot_options || {});
+  return {
+    content: [
+      shot.imageBlock,
+      {
+        type: "text",
+        text: JSON.stringify({ action: actionResult, screenshot: shot.meta }, null, 2),
+      },
+    ],
+  };
+}
+
+async function executeSingleAction(name, args = {}, defaultSpace = "screen") {
+  const space = args.coordinate_space || defaultSpace;
+  switch (name) {
+    case "focus_window": {
+      const payload = {};
+      if (args.title !== undefined) payload.title = args.title;
+      if (args.process !== undefined) payload.process = args.process;
+      if (args.hwnd !== undefined) payload.hwnd = args.hwnd;
+      return helper.call("focus_window", payload);
+    }
+    case "move": {
+      const pt = resolvePoint(args.x, args.y, space);
+      return helper.call("mouse_move", pt);
+    }
+    case "click": {
+      const payload = {
+        button: args.button || "left",
+        clicks: args.clicks !== undefined ? args.clicks : 1,
+      };
+      if (args.x !== undefined && args.y !== undefined) {
+        const pt = resolvePoint(args.x, args.y, space);
+        payload.x = pt.x;
+        payload.y = pt.y;
+      }
+      if (args.modifiers) payload.modifiers = args.modifiers;
+      return helper.call("mouse_click", payload);
+    }
+    case "down": {
+      const payload = { button: args.button || "left" };
+      if (args.x !== undefined && args.y !== undefined) {
+        const pt = resolvePoint(args.x, args.y, space);
+        payload.x = pt.x;
+        payload.y = pt.y;
+      }
+      return helper.call("mouse_down", payload);
+    }
+    case "up": {
+      const payload = { button: args.button || "left" };
+      if (args.x !== undefined && args.y !== undefined) {
+        const pt = resolvePoint(args.x, args.y, space);
+        payload.x = pt.x;
+        payload.y = pt.y;
+      }
+      return helper.call("mouse_up", payload);
+    }
+    case "drag": {
+      const from = resolvePoint(args.from_x, args.from_y, space);
+      const to = resolvePoint(args.to_x, args.to_y, space);
+      const payload = {
+        fromX: from.x,
+        fromY: from.y,
+        toX: to.x,
+        toY: to.y,
+        button: args.button || "left",
+        steps: args.steps !== undefined ? args.steps : 15,
+        durationMs: args.duration_ms !== undefined ? args.duration_ms : 300,
+      };
+      if (args.modifiers) payload.modifiers = args.modifiers;
+      return helper.call("mouse_drag", payload);
+    }
+    case "scroll": {
+      const payload = {
+        delta: args.delta,
+        horizontal: Boolean(args.horizontal),
+      };
+      if (args.x !== undefined && args.y !== undefined) {
+        const pt = resolvePoint(args.x, args.y, space);
+        payload.x = pt.x;
+        payload.y = pt.y;
+      }
+      return helper.call("mouse_scroll", payload);
+    }
+    case "type": {
+      return helper.call("type_text", {
+        text: args.text,
+        intervalMs: args.interval_ms !== undefined ? args.interval_ms : 5,
+        pressEnter: Boolean(args.press_enter),
+        mode: args.mode || "auto",
+      });
+    }
+    case "key": {
+      const payload = {
+        keys: args.keys,
+        repeat: args.repeat !== undefined ? args.repeat : 1,
+        holdMs: args.hold_ms !== undefined ? args.hold_ms : 15,
+      };
+      return helper.call("press_key", payload);
+    }
+    case "wait": {
+      const ms = Math.max(0, Math.min(10000, Number(args.ms !== undefined ? args.ms : 500)));
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      return { waitedMs: ms };
+    }
+    default:
+      throw new Error(`Unknown batch action: ${name}`);
+  }
+}
+
+async function handleToolCall(name, args = {}) {
+  switch (name) {
+    case "cua_screen_info": {
+      const res = await helper.call("screen_info");
+      return jsonText(res);
+    }
+
+    case "cua_screenshot": {
+      const shot = await captureScreenshot(args);
+      return {
+        content: [
+          shot.imageBlock,
+          {
+            type: "text",
+            text: JSON.stringify(shot.meta, null, 2),
+          },
+        ],
+      };
+    }
+
+    case "cua_mouse_move": {
+      const res = await executeSingleAction("move", args);
+      return jsonText(res);
+    }
+
+    case "cua_mouse_click": {
+      const res = await executeSingleAction("click", args);
+      return maybeAppendScreenshot(res, args);
+    }
+
+    case "cua_mouse_down": {
+      const res = await executeSingleAction("down", args);
+      return jsonText(res);
+    }
+
+    case "cua_mouse_up": {
+      const res = await executeSingleAction("up", args);
+      return jsonText(res);
+    }
+
+    case "cua_mouse_drag": {
+      const res = await executeSingleAction("drag", args);
+      return maybeAppendScreenshot(res, args);
+    }
+
+    case "cua_mouse_scroll": {
+      const res = await executeSingleAction("scroll", args);
+      return maybeAppendScreenshot(res, args);
+    }
+
+    case "cua_type_text": {
+      const res = await executeSingleAction("type", args);
+      return maybeAppendScreenshot(res, args);
+    }
+
+    case "cua_press_key": {
+      const res = await executeSingleAction("key", args);
+      return maybeAppendScreenshot(res, args);
+    }
+
+    case "cua_list_windows": {
+      const res = await helper.call("list_windows");
+      return jsonText({ windows: res });
+    }
+
+    case "cua_focus_window": {
+      const res = await executeSingleAction("focus_window", args);
+      return maybeAppendScreenshot(res, args);
+    }
+
+    case "cua_wait": {
+      const res = await executeSingleAction("wait", args);
+      return jsonText(res);
+    }
+
+    case "cua_batch": {
+      const list = Array.isArray(args.actions) ? args.actions : [];
+      if (list.length === 0) {
+        throw new Error("cua_batch requires a non-empty 'actions' array.");
+      }
+      const stopOnError = args.stop_on_error !== undefined ? Boolean(args.stop_on_error) : true;
+      const defaultSpace = args.coordinate_space || "screen";
+      const steps = [];
+      let failed = false;
+
+      for (let i = 0; i < list.length; i++) {
+        const step = list[i];
+        try {
+          const result = await executeSingleAction(step.action, step, defaultSpace);
+          steps.push({ index: i, action: step.action, ok: true, result });
+        } catch (err) {
+          failed = true;
+          steps.push({
+            index: i,
+            action: step.action,
+            ok: false,
+            error: err && err.message ? err.message : String(err),
+          });
+          if (stopOnError) {
+            break;
+          }
+        }
+      }
+
+      const summary = {
+        total: list.length,
+        executed: steps.length,
+        ok: !failed,
+        steps,
+      };
+
+      const wantShot = args.screenshot_after !== undefined ? Boolean(args.screenshot_after) : true;
+      if (!wantShot) {
+        return jsonText(summary);
+      }
+      const shot = await captureScreenshot(args.screenshot_options || {});
+      return {
+        content: [
+          shot.imageBlock,
+          {
+            type: "text",
+            text: JSON.stringify({ batch: summary, screenshot: shot.meta }, null, 2),
+          },
+        ],
+      };
+    }
+
+    case "cua_ui_tree": {
+      const payload = {};
+      if (args.title !== undefined) payload.title = args.title;
+      if (args.process !== undefined) payload.process = args.process;
+      if (args.hwnd !== undefined) payload.hwnd = args.hwnd;
+      if (args.query !== undefined) payload.query = args.query;
+      if (args.control_type !== undefined) payload.controlType = args.control_type;
+      if (args.max_depth !== undefined) payload.maxDepth = args.max_depth;
+      if (args.max_nodes !== undefined) payload.maxNodes = args.max_nodes;
+      if (args.only_interactive !== undefined) payload.onlyInteractive = args.only_interactive;
+      if (args.timeout_ms !== undefined) payload.timeoutMs = args.timeout_ms;
+      const res = await helper.call("ui_tree", payload);
+      return jsonText(res);
+    }
+
+    case "cua_ui_click": {
+      const payload = {
+        button: args.button || "left",
+        clicks: args.clicks !== undefined ? args.clicks : 1,
+        useInvoke: Boolean(args.use_invoke),
+      };
+      if (args.query !== undefined) payload.query = args.query;
+      if (args.control_type !== undefined) payload.controlType = args.control_type;
+      if (args.index !== undefined) payload.index = args.index;
+      if (args.title !== undefined) payload.title = args.title;
+      if (args.process !== undefined) payload.process = args.process;
+      if (args.hwnd !== undefined) payload.hwnd = args.hwnd;
+      if (args.max_depth !== undefined) payload.maxDepth = args.max_depth;
+      if (args.max_nodes !== undefined) payload.maxNodes = args.max_nodes;
+      if (args.timeout_ms !== undefined) payload.timeoutMs = args.timeout_ms;
+      const res = await helper.call("ui_click", payload);
+      return maybeAppendScreenshot(res, args);
+    }
+
+    case "cua_snapshot_text": {
+      const payload = {};
+      if (args.title !== undefined) payload.title = args.title;
+      if (args.process !== undefined) payload.process = args.process;
+      if (args.hwnd !== undefined) payload.hwnd = args.hwnd;
+      if (args.query !== undefined) payload.query = args.query;
+      if (args.control_type !== undefined) payload.controlType = args.control_type;
+      if (args.max_depth !== undefined) payload.maxDepth = args.max_depth;
+      if (args.max_nodes !== undefined) payload.maxNodes = args.max_nodes;
+      if (args.timeout_ms !== undefined) payload.timeoutMs = args.timeout_ms;
+      const res = await helper.call("snapshot_text", payload);
+      return jsonText(res);
+    }
+
+    case "cua_open_url": {
+      const res = await helper.call("open_url", { url: args.url });
+      return jsonText(res);
+    }
+
+    case "cua_launch_app": {
+      const payload = {
+        app: args.app,
+        focusIfRunning: args.focus_if_running !== undefined ? Boolean(args.focus_if_running) : true,
+      };
+      if (args.args !== undefined) payload.args = args.args;
+      const res = await helper.call("launch_app", payload);
+      return jsonText(res);
+    }
+
+    default:
+      throw new Error(`Unknown tool: ${name}`);
+  }
+}
+
+function sendJson(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\n");
+}
+
+function sendResult(id, result) {
+  sendJson({ jsonrpc: "2.0", id, result });
+}
+
+function sendError(id, code, message) {
+  sendJson({ jsonrpc: "2.0", id, error: { code, message } });
+}
+
+const inputRl = readline.createInterface({
+  input: process.stdin,
+  crlfDelay: Infinity,
+});
+
+inputRl.on("line", async (line) => {
+  if (!line || !line.trim()) {
+    return;
+  }
+
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch (err) {
+    sendError(null, -32700, `Parse error: ${err.message}`);
+    return;
+  }
+
+  // Notifications have no id — ignore silently.
+  if (msg.id === undefined || msg.id === null) {
+    return;
+  }
+
+  const { id, method, params } = msg;
+
+  try {
+    if (method === "initialize") {
+      const clientVersion = params && typeof params.protocolVersion === "string"
+        ? params.protocolVersion
+        : "2024-11-05";
+      sendResult(id, {
+        protocolVersion: clientVersion,
+        capabilities: {
+          tools: {},
+        },
+        serverInfo: {
+          name: "computer-use",
+          version: "1.2.0",
+        },
+      });
+      return;
+    }
+
+    if (method === "ping") {
+      sendResult(id, {});
+      return;
+    }
+
+    if (method === "tools/list") {
+      sendResult(id, { tools: TOOLS });
+      return;
+    }
+
+    if (method === "tools/call") {
+      const toolName = params && params.name;
+      const toolArgs = (params && params.arguments) || {};
+      try {
+        const result = await handleToolCall(toolName, toolArgs);
+        sendResult(id, result);
+      } catch (toolErr) {
+        sendResult(id, {
+          content: [
+            {
+              type: "text",
+              text: `Error: ${toolErr && toolErr.message ? toolErr.message : String(toolErr)}`,
+            },
+          ],
+          isError: true,
+        });
+      }
+      return;
+    }
+
+    sendError(id, -32601, `Method not found: ${method}`);
+  } catch (err) {
+    sendError(id, -32603, err && err.message ? err.message : String(err));
+  }
+});
+
+function shutdown() {
+  helper.close();
+  process.exit(0);
+}
+
+inputRl.on("close", shutdown);
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

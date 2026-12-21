@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "node",
+      "args": [
+        "<PATH_TO_REPO>\\src\\server.mjs"
+      ]
+    }
+  }
+}

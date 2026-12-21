@@ -1,0 +1,17 @@
+{
+  "name": "computer-use",
+  "displayName": "Windows Computer Use",
+  "version": "1.1.0",
+  "description": "Fast direct Windows desktop GUI control (JPEG/PNG screenshots, action batching, mouse, keyboard with hold_ms, Unicode typing, window management, and Windows UI Automation) via a zero-dependency local MCP server.",
+  "author": {
+    "name": "cadakerem"
+  },
+  "keywords": [
+    "computer-use",
+    "windows",
+    "gui",
+    "automation",
+    "ui-automation",
+    "mcp"
+  ]
+}

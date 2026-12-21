@@ -1,0 +1,21 @@
+# Compiled native helper (rebuild via .\build.ps1)
+src/WinCuaHelper.exe
+src/*.pdb
+
+# Logs & temp captures
+*.log
+*.tmp
+temp/
+tmp/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Local secrets/config overrides
+mcp_config.json
+.env
+.env.*
