@@ -520,6 +520,17 @@ namespace WinCuaHelper
             return EnumerateAppWindows();
         }
 
+        private static readonly System.Globalization.CompareInfo TrCompare =
+            new System.Globalization.CultureInfo("tr-TR").CompareInfo;
+
+        private static bool ContainsIgnoreCase(string haystack, string needle)
+        {
+            if (string.IsNullOrEmpty(needle)) return true;
+            if (string.IsNullOrEmpty(haystack)) return false;
+            return haystack.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   TrCompare.IndexOf(haystack, needle, System.Globalization.CompareOptions.IgnoreCase) >= 0;
+        }
+
         private static Dictionary<string, object> FindWindowMatch(Dictionary<string, object> req, string titleOverride)
         {
             List<Dictionary<string, object>> windows = EnumerateAppWindows();
@@ -544,7 +555,7 @@ namespace WinCuaHelper
                 for (int i = 0; i < windows.Count; i++)
                 {
                     string t = Convert.ToString(windows[i]["title"]);
-                    if (t.IndexOf(targetTitle, StringComparison.OrdinalIgnoreCase) >= 0)
+                    if (ContainsIgnoreCase(t, targetTitle))
                     {
                         return windows[i];
                     }
@@ -556,7 +567,7 @@ namespace WinCuaHelper
                 for (int i = 0; i < windows.Count; i++)
                 {
                     string p = Convert.ToString(windows[i]["process"]);
-                    if (p.IndexOf(targetProcess, StringComparison.OrdinalIgnoreCase) >= 0)
+                    if (ContainsIgnoreCase(p, targetProcess))
                     {
                         return windows[i];
                     }
@@ -611,8 +622,13 @@ namespace WinCuaHelper
             }
 
             Thread.Sleep(40);
-            match["focused"] = (Native.GetForegroundWindow() == hwnd);
+            bool isFocused = (Native.GetForegroundWindow() == hwnd);
+            match["focused"] = isFocused;
             match["minimized"] = Native.IsIconic(hwnd);
+            if (!isFocused)
+            {
+                throw new Exception("Failed to focus window: " + Convert.ToString(match["title"]));
+            }
             return match;
         }
 
@@ -671,20 +687,27 @@ namespace WinCuaHelper
             int quality = Clamp(GetInt(req, "quality", 78), 10, 100);
             bool drawCursor = GetBool(req, "drawCursor", true);
             bool drawGrid = GetBool(req, "drawGrid", false);
+            string safeDir = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "antigravity-cua"));
+            Directory.CreateDirectory(safeDir);
             string savePath = GetString(req, "savePath", "");
             if (savePath.Length == 0)
             {
-                string dir = Path.Combine(Path.GetTempPath(), "antigravity-cua");
-                Directory.CreateDirectory(dir);
-                savePath = Path.Combine(dir, usePng ? "latest.png" : "latest.jpg");
+                savePath = Path.Combine(safeDir, usePng ? "latest.png" : "latest.jpg");
             }
             else
             {
-                string parent = Path.GetDirectoryName(savePath);
+                string resolved = Path.GetFullPath(savePath);
+                string prefix = safeDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                if (!resolved.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new Exception("save_path must be inside: " + safeDir);
+                }
+                string parent = Path.GetDirectoryName(resolved);
                 if (!string.IsNullOrEmpty(parent))
                 {
                     Directory.CreateDirectory(parent);
                 }
+                savePath = resolved;
             }
 
             Native.POINT cur;
@@ -971,6 +994,7 @@ namespace WinCuaHelper
 
                 for (int s = 1; s <= steps; s++)
                 {
+                    CheckFailsafe(req);
                     double t = (double)s / steps;
                     int cx = (int)Math.Round(fromX + (toX - fromX) * t);
                     int cy = (int)Math.Round(fromY + (toY - fromY) * t);
@@ -1059,6 +1083,7 @@ namespace WinCuaHelper
 
                 for (int i = 0; i < text.Length; i++)
                 {
+                    CheckFailsafe(req);
                     char ch = text[i];
                     if (ch == '\r')
                     {
@@ -1130,6 +1155,7 @@ namespace WinCuaHelper
 
             for (int r = 0; r < repeat; r++)
             {
+                CheckFailsafe(req);
                 try
                 {
                     for (int i = 0; i < vks.Count; i++)
@@ -1509,6 +1535,14 @@ namespace WinCuaHelper
                 throw new Exception("Target UI element does not have clickable screen bounds.");
             }
 
+            // Ensure the target window is actually in the foreground before clicking screen coordinates.
+            if (Native.GetForegroundWindow() != hwnd || Native.IsIconic(hwnd))
+            {
+                var focusReq = new Dictionary<string, object>();
+                focusReq["hwnd"] = hwnd.ToInt64();
+                CmdFocusWindow(focusReq);
+            }
+
             Dictionary<string, object> center = (Dictionary<string, object>)targetInfo["center"];
             int cx = Convert.ToInt32(center["x"]);
             int cy = Convert.ToInt32(center["y"]);
@@ -1642,8 +1676,7 @@ namespace WinCuaHelper
                 {
                     string proc = Convert.ToString(windows[i]["process"]);
                     string title = Convert.ToString(windows[i]["title"]);
-                    if (proc.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        title.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0)
+                    if (ContainsIgnoreCase(proc, key) || ContainsIgnoreCase(title, key))
                     {
                         var focusReq = new Dictionary<string, object>();
                         focusReq["hwnd"] = windows[i]["hwnd"];
@@ -2035,13 +2068,26 @@ namespace WinCuaHelper
                 string s = ((string)raw).Trim();
                 if (s.Length > 0)
                 {
-                    string[] parts = s.Split('+');
-                    for (int i = 0; i < parts.Length; i++)
+                    if (s == "+")
                     {
-                        string t = parts[i].Trim();
-                        if (t.Length > 0)
+                        tokens.Add("+");
+                    }
+                    else
+                    {
+                        bool endsWithPlusKey = s.EndsWith("++");
+                        string work = endsWithPlusKey ? s.Substring(0, s.Length - 1) : s;
+                        string[] parts = work.Split('+');
+                        for (int i = 0; i < parts.Length; i++)
                         {
-                            tokens.Add(t);
+                            string t = parts[i].Trim();
+                            if (t.Length > 0)
+                            {
+                                tokens.Add(t);
+                            }
+                        }
+                        if (endsWithPlusKey)
+                        {
+                            tokens.Add("+");
                         }
                     }
                 }

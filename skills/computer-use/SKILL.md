@@ -42,7 +42,7 @@ You have direct access to the Windows desktop through the `computer-use` MCP too
 
 ## Typing & Hotkeys
 
-- `cua_type_text` uses Win32 `KEYEVENTF_UNICODE`, so **Turkish characters (`ç, ğ, ı, İ, ö, ş, ü`)** work accurately regardless of keyboard layout.
+- `cua_type_text` uses `mode: "auto"` by default (layout-aware hardware keys + `KEYEVENTF_UNICODE` fallback), and also supports explicit `mode: "unicode"` or `mode: "paste"` so **Turkish characters (`ç, ğ, ı, İ, ö, ş, ü`)** work accurately regardless of keyboard layout.
 - `cua_press_key` accepts `'enter'`, `'esc'`, `'ctrl+s'`, `'ctrl+shift+p'`, `'alt+tab'`, or key arrays.
 
 ## Safety & Failsafe

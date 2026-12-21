@@ -59,6 +59,10 @@ class HelperClient {
       }
     });
 
+    proc.stdin.on("error", (err) => {
+      this.rejectAll(new Error(`Helper stdin error: ${err.message}`));
+    });
+
     proc.stderr.on("data", (chunk) => {
       process.stderr.write(`[computer-use][helper] ${chunk.toString("utf8")}`);
     });
@@ -82,12 +86,50 @@ class HelperClient {
     this.pending.clear();
   }
 
-  call(cmd, params = {}, timeoutMs = 20000) {
+  computeTimeoutMs(cmd, params = {}) {
+    if (cmd === "type_text") {
+      const len = typeof params.text === "string" ? params.text.length : 0;
+      const interval = Math.max(0, Math.min(500, Number(params.intervalMs ?? 5)));
+      const perChar = params.mode === "paste" ? 5 : Math.max(interval, 15);
+      return Math.min(120000, Math.max(20000, 5000 + len * perChar));
+    }
+    if (cmd === "press_key") {
+      const repeat = Math.max(1, Math.min(50, Number(params.repeat ?? 1)));
+      const holdMs = Math.max(10, Math.min(5000, Number(params.holdMs ?? 15)));
+      return Math.min(120000, Math.max(20000, 5000 + repeat * (holdMs + 100)));
+    }
+    if (cmd === "mouse_drag") {
+      const durationMs = Math.max(0, Math.min(5000, Number(params.durationMs ?? 300)));
+      return Math.max(20000, 5000 + durationMs);
+    }
+    return 20000;
+  }
+
+  killProc() {
+    if (this.rl) {
+      try {
+        this.rl.close();
+      } catch {}
+      this.rl = null;
+    }
+    if (this.proc) {
+      try {
+        this.proc.stdin.end();
+      } catch {}
+      try {
+        this.proc.kill();
+      } catch {}
+      this.proc = null;
+    }
+  }
+
+  call(cmd, params = {}, timeoutMs = undefined) {
     if (this.closed) {
       return Promise.reject(new Error("Helper client is closed."));
     }
     this.ensureStarted();
 
+    const effectiveTimeout = timeoutMs !== undefined ? timeoutMs : this.computeTimeoutMs(cmd, params);
     const id = this.nextId++;
     const payload = JSON.stringify({ id, cmd, ...params });
 
@@ -95,9 +137,15 @@ class HelperClient {
       const timer = setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
-          reject(new Error(`Helper command '${cmd}' timed out after ${timeoutMs}ms.`));
+          const err = new Error(
+            `Helper command '${cmd}' timed out after ${effectiveTimeout}ms (helper restarted to prevent duplicate actions).`
+          );
+          // Kill the stuck/in-flight daemon so it cannot keep executing after returning timeout.
+          this.killProc();
+          this.rejectAll(err);
+          reject(err);
         }
-      }, timeoutMs);
+      }, effectiveTimeout);
 
       this.pending.set(id, { resolve, reject, timer });
 
@@ -639,16 +687,23 @@ async function maybeAppendScreenshot(actionResult, args = {}) {
   if (!args.screenshot_after) {
     return jsonText(actionResult);
   }
-  const shot = await captureScreenshot(args.screenshot_options || {});
-  return {
-    content: [
-      shot.imageBlock,
-      {
-        type: "text",
-        text: JSON.stringify({ action: actionResult, screenshot: shot.meta }, null, 2),
-      },
-    ],
-  };
+  try {
+    const shot = await captureScreenshot(args.screenshot_options || {});
+    return {
+      content: [
+        shot.imageBlock,
+        {
+          type: "text",
+          text: JSON.stringify({ action: actionResult, screenshot: shot.meta }, null, 2),
+        },
+      ],
+    };
+  } catch (shotErr) {
+    return jsonText({
+      action: actionResult,
+      screenshotError: shotErr && shotErr.message ? shotErr.message : String(shotErr),
+    });
+  }
 }
 
 async function executeSingleAction(name, args = {}, defaultSpace = "screen") {
@@ -864,16 +919,23 @@ async function handleToolCall(name, args = {}) {
       if (!wantShot) {
         return jsonText(summary);
       }
-      const shot = await captureScreenshot(args.screenshot_options || {});
-      return {
-        content: [
-          shot.imageBlock,
-          {
-            type: "text",
-            text: JSON.stringify({ batch: summary, screenshot: shot.meta }, null, 2),
-          },
-        ],
-      };
+      try {
+        const shot = await captureScreenshot(args.screenshot_options || {});
+        return {
+          content: [
+            shot.imageBlock,
+            {
+              type: "text",
+              text: JSON.stringify({ batch: summary, screenshot: shot.meta }, null, 2),
+            },
+          ],
+        };
+      } catch (shotErr) {
+        return jsonText({
+          batch: summary,
+          screenshotError: shotErr && shotErr.message ? shotErr.message : String(shotErr),
+        });
+      }
     }
 
     case "cua_ui_tree": {

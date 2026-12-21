@@ -10,12 +10,12 @@
 ## ⚡ Features
 - **Zero External Dependencies:** Pure Node.js ESM (`src/server.mjs`) paired with a native C# daemon (`src/WinCuaHelper.cs`) compiled with Windows' built-in .NET Framework `csc.exe`. No third-party npm or Python packages.
 - **UI Automation First (Turbo Mode):** `cua_snapshot_text` returns both the visible window list and the focused window's UI Automation tree (accelerated with `CacheRequest`) in ~100–300 ms — zero screenshots or image tokens required.
-- **Native Invoke & Click:** `cua_ui_click` triggers `InvokePattern` directly when available, falling back to exact center coordinates without moving the cursor unnecessarily.
+- **Native Invoke & Click:** `cua_ui_click` focuses the target window and clicks by accessibility query; pass `use_invoke: true` to try native `InvokePattern` first without moving the cursor.
 - **Action Batching:** `cua_batch` chains up to 25 desktop steps (`focus_window`, `click`, `drag`, `scroll`, `type`, `key`, `wait`) in a single MCP round-trip.
 - **Smart Hybrid Screenshots:** Defaults to fast JPEG (`max_width: 1024`, `quality: 78`) and switches to lossless PNG or cropped `region` captures for dense UIs and tiny icons, with automatic `coordinate_space: "image"` mapping.
-- **True Unicode / Turkish Typing:** Uses Win32 `KEYEVENTF_UNICODE` so Turkish (`ç, ğ, ı, İ, ö, ş, ü`) and international characters type accurately regardless of keyboard layout.
+- **True Unicode / Turkish Typing:** Uses layout-aware hardware keys in `auto` mode with Win32 `KEYEVENTF_UNICODE` fallback (or explicit `mode: "unicode"` / `mode: "paste"`) so Turkish (`ç, ğ, ı, İ, ö, ş, ü`) and international characters type accurately.
 - **3D Viewport Friendly:** Supports modifier drags (`Alt+Left/Middle/Right`) and `hold_ms` (`10–5000 ms`) for Maya, Blender, and custom-drawn canvases.
-- **Built-in Failsafe:** Moving the physical mouse cursor to the top-left corner `(0, 0)` triggers `FAILSAFE_TRIGGERED` and halts all further input immediately.
+- **Failsafe & Safe Capture Paths:** Moving the physical mouse cursor to `(0, 0)` triggers `FAILSAFE_TRIGGERED` at command start and inside typing, drag, and repeat loops. Custom `save_path` values are restricted to `%TEMP%\antigravity-cua\`.
 
 ## 🏗️ Architecture & Under the Hood
 

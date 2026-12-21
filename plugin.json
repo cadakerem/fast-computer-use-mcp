@@ -1,7 +1,7 @@
 {
   "name": "computer-use",
   "displayName": "Fast Computer Use MCP",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Fast direct Windows desktop GUI control (JPEG/PNG screenshots, action batching, mouse, keyboard with hold_ms, Unicode typing, window management, and Windows UI Automation) via a zero-dependency local MCP server.",
   "author": {
     "name": "cadakerem"
