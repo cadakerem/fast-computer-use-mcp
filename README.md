@@ -1,11 +1,11 @@
-# Windows Computer Use MCP
+# Fast Computer Use
 
-![License](https://img.shields.io/github/license/cadakerem/windows-computer-use-mcp)
-![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?logo=windows)
+![License](https://img.shields.io/github/license/cadakerem/fast-computer-use)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64%20(Linux%20planned)-0078D6?logo=windows)
 ![Node.js](https://img.shields.io/badge/node-%E2%89%A518-339933?logo=node.js&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)
 
-> A fast, zero-dependency local **Model Context Protocol (MCP)** server for direct Windows desktop GUI control — combining UI Automation, Unicode typing, action batching, and smart JPEG/PNG screenshots.
+> A fast, zero-dependency local **Model Context Protocol (MCP)** server for direct desktop GUI control — currently supporting Windows 10/11 (with Linux support on the roadmap), combining UI Automation, Unicode typing, action batching, and smart JPEG/PNG screenshots.
 
 ## ⚡ Features
 - **Zero External Dependencies:** Pure Node.js ESM (`src/server.mjs`) paired with a native C# daemon (`src/WinCuaHelper.cs`) compiled with Windows' built-in .NET Framework `csc.exe`. No third-party npm or Python packages.
@@ -44,8 +44,8 @@ Prerequisites: **Windows 10 / 11 (x64)**, **Node.js 18+**, and built-in **.NET F
 
 ```powershell
 # Clone the repository
-git clone https://github.com/cadakerem/windows-computer-use-mcp.git
-cd windows-computer-use-mcp
+git clone https://github.com/cadakerem/fast-computer-use.git
+cd fast-computer-use
 
 # Compile the native helper directly from source
 .\build.ps1
@@ -61,7 +61,7 @@ Copy `mcp_config.example.json` into your MCP client configuration (for example, 
     "computer-use": {
       "command": "node",
       "args": [
-        "C:\\path\\to\\windows-computer-use-mcp\\src\\server.mjs"
+        "C:\\path\\to\\fast-computer-use\\src\\server.mjs"
       ]
     }
   }
