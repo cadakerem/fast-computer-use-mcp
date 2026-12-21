@@ -1,71 +1,74 @@
 # Windows Computer Use MCP
 
-Fast, zero-dependency Windows desktop GUI automation via a local **Model Context Protocol (MCP)** server backed by a native C# daemon (`WinCuaHelper.exe`).
+![License](https://img.shields.io/github/license/cadakerem/windows-computer-use-mcp)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?logo=windows)
+![Node.js](https://img.shields.io/badge/node-%E2%89%A518-339933?logo=node.js&logoColor=white)
+![Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)
 
-Designed for AI agents (Antigravity, Claude Desktop, or any stdio MCP client) that need low-latency, token-efficient control over native Windows applications, browsers, and 3D viewports.
+> A fast, zero-dependency local **Model Context Protocol (MCP)** server for direct Windows desktop GUI control — combining UI Automation, Unicode typing, action batching, and smart JPEG/PNG screenshots.
 
-## Key Features
+## ⚡ Features
+- **Zero External Dependencies:** Pure Node.js ESM (`src/server.mjs`) paired with a native C# daemon (`src/WinCuaHelper.cs`) compiled with Windows' built-in .NET Framework `csc.exe`. No third-party npm or Python packages.
+- **UI Automation First (Turbo Mode):** `cua_snapshot_text` returns both the visible window list and the focused window's UI Automation tree (accelerated with `CacheRequest`) in ~100–300 ms — zero screenshots or image tokens required.
+- **Native Invoke & Click:** `cua_ui_click` triggers `InvokePattern` directly when available, falling back to exact center coordinates without moving the cursor unnecessarily.
+- **Action Batching:** `cua_batch` chains up to 25 desktop steps (`focus_window`, `click`, `drag`, `scroll`, `type`, `key`, `wait`) in a single MCP round-trip.
+- **Smart Hybrid Screenshots:** Defaults to fast JPEG (`max_width: 1024`, `quality: 78`) and switches to lossless PNG or cropped `region` captures for dense UIs and tiny icons, with automatic `coordinate_space: "image"` mapping.
+- **True Unicode / Turkish Typing:** Uses Win32 `KEYEVENTF_UNICODE` so Turkish (`ç, ğ, ı, İ, ö, ş, ü`) and international characters type accurately regardless of keyboard layout.
+- **3D Viewport Friendly:** Supports modifier drags (`Alt+Left/Middle/Right`) and `hold_ms` (`10–5000 ms`) for Maya, Blender, and custom-drawn canvases.
+- **Built-in Failsafe:** Moving the physical mouse cursor to the top-left corner `(0, 0)` triggers `FAILSAFE_TRIGGERED` and halts all further input immediately.
 
-- **Zero external dependencies:** Pure Node.js ESM (`src/server.mjs`) + native C# (`src/WinCuaHelper.cs`) compiled with Windows' built-in .NET Framework `csc.exe`.
-- **UI Automation first (turbo mode):** `cua_snapshot_text` returns the visible window list + UI Automation tree (accelerated with `CacheRequest`) in ~100–300 ms — no screenshot or image tokens required.
-- **Native invoke & click:** `cua_ui_click` triggers `InvokePattern` directly when supported, falling back to exact center coordinates.
-- **Action batching:** `cua_batch` chains up to 25 steps (`focus_window`, `click`, `drag`, `scroll`, `type`, `key`, `wait`) in one MCP round-trip.
-- **Smart screenshots:** Defaults to fast JPEG (`max_width: 1024`, `quality: 78`); supports lossless PNG, `region` cropping, coordinate grids, and automatic `coordinate_space: "image"` mapping for pixel-accurate clicks.
-- **True Unicode typing:** Uses Win32 `KEYEVENTF_UNICODE` so Turkish (`ç, ğ, ı, İ, ö, ş, ü`) and international characters type accurately regardless of keyboard layout.
-- **3D viewport friendly:** Supports modifier drags (`Alt+Left/Middle/Right`) and `hold_ms` (`10–5000 ms`) for Maya, Blender, and similar apps.
-- **Built-in failsafe:** Moving the physical cursor to the top-left corner `(0, 0)` immediately blocks further input (`FAILSAFE_TRIGGERED`).
+## 🏗️ Architecture & Under the Hood
 
-## Architecture
+- **Language:** JavaScript (Node.js ESM) & C# (.NET Framework 4.x x64)
+- **Libraries:** Zero external libraries — uses built-in Node.js modules, Win32 APIs, `UIAutomationClient`, `System.Drawing`, and `System.Windows.Forms`
+- **Design Pattern:** Persistent stdio JSON-RPC bridge → newline-delimited JSON pipe → native Per-Monitor DPI v2 daemon (`WinCuaHelper.exe`)
 
 ```text
-MCP Client (stdio JSON-RPC)
+MCP Client (Antigravity / Claude Desktop / stdio JSON-RPC)
         │
         ▼
   src/server.mjs          (Node.js ESM, zero npm deps)
         │  newline-delimited JSON pipe
         ▼
-  src/WinCuaHelper.exe    (C# .NET Framework x64 daemon, Per-Monitor DPI v2)
+  src/WinCuaHelper.exe    (C# x64 daemon, Per-Monitor DPI v2)
         ├── Win32 Input / Window / Clipboard APIs
         ├── UIAutomationClient (CacheRequest + InvokePattern)
         └── GDI+ Screen Capture (JPEG / PNG)
 ```
 
-## Prerequisites
+Keeping `WinCuaHelper.exe` alive as a daemon avoids process startup overhead on every action, while `CacheRequest` minimizes cross-process UI Automation IPC calls.
 
-- **Windows 10 / 11 (x64)**
-- **Node.js 18+**
-- **.NET Framework 4.x Developer/Runtime** (built into Windows; `csc.exe` at `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`)
+## 📦 Installation
 
-## Quick Start
+Prerequisites: **Windows 10 / 11 (x64)**, **Node.js 18+**, and built-in **.NET Framework 4.x** (`csc.exe`).
 
-1. **Clone the repository:**
-   ```powershell
-   git clone https://github.com/cadakerem/windows-computer-use-mcp.git
-   cd windows-computer-use-mcp
-   ```
+```powershell
+# Clone the repository
+git clone https://github.com/cadakerem/windows-computer-use-mcp.git
+cd windows-computer-use-mcp
 
-2. **Compile the native helper:**
-   ```powershell
-   .\build.ps1
-   ```
-   This builds `src\WinCuaHelper.exe` directly from `src\WinCuaHelper.cs` so you never have to trust a prebuilt binary.
+# Compile the native helper directly from source
+.\build.ps1
+```
 
-3. **Register with your MCP client:**
-   Copy `mcp_config.example.json` to your client's MCP configuration (e.g., Antigravity plugin `mcp_config.json`) and replace `<PATH_TO_REPO>` with the full path to this repository:
-   ```json
-   {
-     "mcpServers": {
-       "computer-use": {
-         "command": "node",
-         "args": [
-           "C:\\path\\to\\windows-computer-use-mcp\\src\\server.mjs"
-         ]
-       }
-     }
-   }
-   ```
+## 💻 Usage
 
-## Available Tools (19)
+Copy `mcp_config.example.json` into your MCP client configuration (for example, your Antigravity plugin's `mcp_config.json`) and replace `<PATH_TO_REPO>` with the full path to this repository:
+
+```json
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "node",
+      "args": [
+        "C:\\path\\to\\windows-computer-use-mcp\\src\\server.mjs"
+      ]
+    }
+  }
+}
+```
+
+### Available Tools (19)
 
 | Category | Tool | Description |
 | :--- | :--- | :--- |
@@ -73,7 +76,7 @@ MCP Client (stdio JSON-RPC)
 | | `cua_list_windows` | Visible windows with `hwnd`, title, process, PID, bounds, minimized, and focused state |
 | | `cua_focus_window` | Restore and focus a window by `hwnd`, title substring, or process name |
 | | `cua_open_url` | Open an `http://` or `https://` URL directly in the default browser |
-| | `cua_launch_app` | Focus a running app or launch a new executable directly |
+| | `cua_launch_app` | Focus a running app or launch an executable directly |
 | **UI Automation** | `cua_snapshot_text` | Compact 1-shot window list + UI Automation tree (`CacheRequest`) |
 | | `cua_ui_tree` | Query accessibility tree elements with names, types, bounds, and center coordinates |
 | | `cua_ui_click` | Find and click/invoke a UI element by accessibility query or control type |
@@ -89,17 +92,20 @@ MCP Client (stdio JSON-RPC)
 | **Control & Batching** | `cua_wait` | Wait for a specified duration in milliseconds |
 | | `cua_batch` | Execute up to 25 actions sequentially in a single MCP call |
 
-## Security & Safety
+### ⚠️ Safety & Failsafe
+- Because this server grants an AI agent mouse, keyboard, and window control, use it only with trusted local clients and models.
+- Move the physical mouse cursor to `(0, 0)` (top-left corner of the primary monitor) at any time to trigger `FAILSAFE_TRIGGERED` and block further input actions.
 
-- Because this server grants an AI agent mouse, keyboard, and window control, run it only with trusted local clients and models.
-- **Emergency stop:** Move the physical mouse cursor to `(0, 0)` (top-left corner of the primary monitor) to trigger `FAILSAFE_TRIGGERED` and halt further input actions.
-- Source code is intentionally self-contained with zero third-party packages for easy auditing.
-
-## Roadmap
-
-- [x] Windows 10/11 native C# helper + UI Automation + Unicode typing
+## 🗺️ Roadmap
+- [x] Windows 10/11 native C# helper + UI Automation + Unicode typing + action batching
 - [ ] Optional Linux backend (X11 / Wayland + AT-SPI accessibility bridge)
 
-## License
+## 🧑‍💻 Developer & Contributions
+Developed by Kerem Barbaros Karnabat ([@cadakerem](https://github.com/cadakerem)).
 
-[MIT](LICENSE)
+> **Note on Repository Structure:** The MCP server lives in `src/server.mjs` and the native helper source in `src/WinCuaHelper.cs`. Compiled binaries (`src/WinCuaHelper.exe`) are intentionally excluded from Git via `.gitignore` and built locally with `build.ps1` for full transparency. Agent workflow instructions are located in `skills/computer-use/SKILL.md`.
+
+Contributions, issues, and feature requests are welcome! Feel free to check the [Issues page](../../issues).
+
+## 📜 License
+This project is licensed under the [MIT License](LICENSE).
