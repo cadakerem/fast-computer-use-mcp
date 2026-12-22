@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Install X11 & system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb openbox xterm x11-xserver-utils xclip \
+            python3-pil libxkbcommon0 libxtst6 xkb-data
+      - name: Run Node MCP tests
+        run: node --test tests/server.test.mjs
+      - name: Run Linux backend unit tests
+        run: python3 tests/linux_backend.test.py -v
+      - name: Run live X11 smoke test (Xvfb + Openbox + xterm)
+        run: xvfb-run -a -s "-screen 0 1280x800x24" python3 tests/x11_live_smoke.py
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build WinCuaHelper.exe
+        shell: pwsh
+        run: .\build.ps1
+      - name: Run Node MCP tests
+        run: node --test tests/server.test.mjs

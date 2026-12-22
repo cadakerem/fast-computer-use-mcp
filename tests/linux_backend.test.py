@@ -37,9 +37,10 @@ from backends.linux.display_wayland import (
     parse_mutter_display_state,
     parse_sway_outputs,
 )
-from backends.linux.display_x11 import parse_xrandr_output
+from backends.linux.a11y_atspi import AtspiAdapter
+from backends.linux.display_x11 import X11DisplayAndInput, parse_xrandr_output
 from backends.linux.helper import LinuxCuaDaemon, _process_line
-from backends.linux.keymap import KEY_KPPLUS, XkbKeyMapper
+from backends.linux.keymap import KEY_KPPLUS, XkbKeyMapper, _parse_xkb_layout_name
 
 
 REQUIRED_CAPS = (
@@ -309,6 +310,35 @@ class KeymapTests(unittest.TestCase):
         inp._send_key = lambda *a, **kw: None
         inp.type_text("🚀🔥✨", interval_ms=0, press_enter=False, mode="auto")
         self.assertEqual(pasted, ["🚀🔥✨"], "consecutive unmapped chars must be pasted as one chunk")
+
+    def test_extra_layout_names_x11_paste_error_and_atspi_deadline(self):
+        import time
+
+        self.assertEqual(_parse_xkb_layout_name("Turkish (Alt-Q)"), ("tr", "alt"))
+        self.assertEqual(_parse_xkb_layout_name("English (Colemak)"), ("us", "colemak"))
+
+        x11 = X11DisplayAndInput.__new__(X11DisplayAndInput)
+        fake_km = mock.MagicMock()
+        fake_km.char_to_evdev.return_value = None
+        x11._keymap = fake_km
+        fake_cb = mock.MagicMock()
+        fake_cb.available = True
+        fake_cb.get_text.return_value = "old"
+        fake_cb.set_text.return_value = False
+        x11._clipboard = fake_cb
+        with self.assertRaises(RuntimeError):
+            x11.type_text("🚀", interval_ms=0, press_enter=False, mode="auto")
+
+        adapter = AtspiAdapter.__new__(AtspiAdapter)
+        adapter.available = True
+        fake_desktop = mock.MagicMock()
+        fake_desktop.get_child_count.return_value = 5
+        fake_atspi = mock.MagicMock()
+        fake_atspi.get_desktop.return_value = fake_desktop
+        adapter._Atspi = fake_atspi
+        node, _title = adapter._find_target_accessible(None, deadline=time.monotonic() - 1.0)
+        self.assertIsNone(node)
+        fake_desktop.get_child_at_index.assert_not_called()
 
     def test_process_line_formats_keyerror_readably(self):
         class _BoomDaemon:

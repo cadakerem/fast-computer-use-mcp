@@ -643,15 +643,16 @@ class X11DisplayAndInput:
             unmapped_buf.clear()
             if self._clipboard.available:
                 prev = self._clipboard.get_text()
-                if self._clipboard.set_text(chunk):
-                    time.sleep(0.02)
-                    try:
-                        self.press_key(["ctrl", "v"])
-                        time.sleep(get_paste_restore_delay_s())
-                    finally:
-                        if prev is not None and self._clipboard.get_text() == chunk:
-                            self._clipboard.set_text(prev)
-                    typed_count += len(chunk)
+                if not self._clipboard.set_text(chunk):
+                    raise RuntimeError("Failed to set clipboard contents.")
+                time.sleep(0.02)
+                try:
+                    self.press_key(["ctrl", "v"])
+                    time.sleep(get_paste_restore_delay_s())
+                finally:
+                    if prev is not None and self._clipboard.get_text() == chunk:
+                        self._clipboard.set_text(prev)
+                typed_count += len(chunk)
             else:
                 log_err(f"Skipping {len(chunk)} unmapped character(s) (no clipboard helper available)")
 

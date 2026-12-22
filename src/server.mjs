@@ -274,7 +274,7 @@ export class HelperClient {
     if (this.verifiedProc === this.proc && this.backendInfo) {
       return this.backendInfo;
     }
-    const info = await this._sendNow("backend_info", {}, 5000);
+    const info = await this._sendNow("backend_info", {}, 10000);
     if (!info || info.protocolVersion !== SUPPORTED_PROTOCOL_VERSION) {
       const got = info && info.protocolVersion;
       this.killProc();

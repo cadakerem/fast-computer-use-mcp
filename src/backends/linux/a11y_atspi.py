@@ -165,7 +165,7 @@ class AtspiAdapter:
             log_err(f"AT-SPI list_windows_fallback error: {ex}")
         return out
 
-    def _find_target_accessible(self, target_window: Optional[Dict[str, Any]]) -> Tuple[Optional[Any], str]:
+    def _find_target_accessible(self, target_window: Optional[Dict[str, Any]], deadline: Optional[float] = None) -> Tuple[Optional[Any], str]:
         """Locate the AT-SPI root accessible matching target_window (or active frame)."""
         if not self.available or self._Atspi is None:
             return None, ""
@@ -181,6 +181,8 @@ class AtspiAdapter:
 
         n_apps = desktop.get_child_count()
         for i in range(n_apps):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             app = desktop.get_child_at_index(i)
             if app is None:
                 continue
@@ -192,6 +194,8 @@ class AtspiAdapter:
 
             n_wins = app.get_child_count()
             for j in range(n_wins):
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
                 win = app.get_child_at_index(j)
                 if win is None:
                     continue
@@ -258,15 +262,17 @@ class AtspiAdapter:
             raise RuntimeError("AT-SPI2 accessibility engine is unavailable.")
         Atspi = self._Atspi
         t0 = time.monotonic()
+        timeout_s = clamp(int(timeout_ms), 100, 5000) / 1000.0
+        deadline = t0 + timeout_s
 
-        root, matched_title = self._find_target_accessible(target_window)
+        root, matched_title = self._find_target_accessible(target_window, deadline=deadline)
         if root is None:
+            self.is_enabled = self._read_a11y_enabled()
             return [], [], False, matched_title or (target_window.get("title", "") if target_window else ""), round((time.monotonic() - t0) * 1000)
 
         off_x, off_y = self._compute_wayland_offset(root, target_window)
         max_depth = clamp(int(max_depth), 1, 10)
         max_nodes = clamp(int(max_nodes), 1, 400)
-        timeout_s = clamp(int(timeout_ms), 100, 5000) / 1000.0
         q_trim = (query or "").strip()
         type_low = (control_type or "").strip().lower()
 
@@ -364,6 +370,8 @@ class AtspiAdapter:
                     pass
 
         elapsed_ms = round((time.monotonic() - t0) * 1000)
+        if not elements:
+            self.is_enabled = self._read_a11y_enabled()
         return elements, matched_nodes, truncated, matched_title, elapsed_ms
 
     def invoke_element(self, node: Any) -> bool:

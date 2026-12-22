@@ -320,8 +320,12 @@ def _parse_xkb_layout_name(name: str) -> Optional[Tuple[str, str]]:
     low = (name or "").strip().lower()
     if not low:
         return None
+    if "turkish" in low and "alt-q" in low:
+        return ("tr", "alt")
     if "turkish" in low:
         return ("tr", "f" if "(f)" in low else "")
+    if "colemak" in low:
+        return ("us", "colemak")
     if "dvorak" in low:
         return ("us", "dvorak")
     if "english (uk)" in low or "united kingdom" in low or "british" in low:
