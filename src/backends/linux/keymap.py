@@ -315,6 +315,28 @@ def key_name_to_keysym(name: str) -> Optional[int]:
     return None
 
 
+def _parse_xkb_layout_name(name: str) -> Optional[Tuple[str, str]]:
+    """Map human-readable Sway/Hyprland keymap names to (layout, variant), or None if unknown."""
+    low = (name or "").strip().lower()
+    if not low:
+        return None
+    if "turkish" in low:
+        return ("tr", "f" if "(f)" in low else "")
+    if "dvorak" in low:
+        return ("us", "dvorak")
+    if "english (uk)" in low or "united kingdom" in low or "british" in low:
+        return ("gb", "")
+    if "english" in low and "intl" in low:
+        return ("us", "intl")
+    if "english" in low:
+        return ("us", "")
+    if "german" in low:
+        return ("de", "")
+    if "french" in low:
+        return ("fr", "")
+    return None
+
+
 def detect_active_xkb_layout() -> Optional[Tuple[str, str]]:
     """Detect active (layout, variant) across KDE, Sway, Hyprland, GNOME, X11, and localectl.
 
@@ -345,15 +367,9 @@ def detect_active_xkb_layout() -> Optional[Tuple[str, str]]:
                 data = json.loads(res.stdout.decode("utf-8", errors="replace"))
                 for inp in data:
                     if inp.get("type") == "keyboard" and inp.get("xkb_active_layout_name"):
-                        name = str(inp.get("xkb_active_layout_name", "")).lower()
-                        if "turkish" in name:
-                            return ("tr", "f" if "(f)" in name else "")
-                        if "german" in name:
-                            return ("de", "")
-                        if "french" in name:
-                            return ("fr", "")
-                        if "english" in name:
-                            return None
+                        parsed = _parse_xkb_layout_name(str(inp.get("xkb_active_layout_name", "")))
+                        if parsed is not None:
+                            return parsed
         except Exception:
             pass
 
@@ -365,15 +381,9 @@ def detect_active_xkb_layout() -> Optional[Tuple[str, str]]:
                 data = json.loads(res.stdout.decode("utf-8", errors="replace"))
                 for kb in data.get("keyboards", []):
                     if kb.get("main") and kb.get("active_keymap"):
-                        name = str(kb.get("active_keymap", "")).lower()
-                        if "turkish" in name:
-                            return ("tr", "f" if "(f)" in name else "")
-                        if "german" in name:
-                            return ("de", "")
-                        if "french" in name:
-                            return ("fr", "")
-                        if "english" in name:
-                            return None
+                        parsed = _parse_xkb_layout_name(str(kb.get("active_keymap", "")))
+                        if parsed is not None:
+                            return parsed
                         break
         except Exception:
             pass

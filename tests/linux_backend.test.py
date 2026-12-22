@@ -20,6 +20,7 @@ from backends.linux.common import (
     ClipboardManager,
     contains_ignore_case,
     create_exclusive_private_file,
+    get_paste_restore_delay_s,
     get_safe_capture_dir,
     parse_key_spec,
     parse_layout_from_qdbus_literal,
@@ -28,6 +29,7 @@ from backends.linux.common import (
     resolve_safe_save_path,
     scale_to_uinput_abs,
 )
+from backends.linux.input_uinput import UinputInputBackend
 from backends.linux.display_kde import parse_kscreen_doctor_json
 from backends.linux.display_wayland import (
     GenericWaylandDisplay,
@@ -258,6 +260,55 @@ class KeymapTests(unittest.TestCase):
                 hit = km.char_to_evdev(ch)
                 self.assertIsNotNone(hit, f"us: {ch!r} must map")
                 self.assertTrue(len(hit[1]) > 0, f"us: {ch!r} must require Shift modifier")
+
+    def test_sway_layout_switch_turkish_to_english_variants(self):
+        import backends.linux.keymap as km_mod
+
+        def _fake_sway(layout_name: str):
+            cp = mock.MagicMock()
+            cp.returncode = 0
+            cp.stdout = json.dumps([{"type": "keyboard", "xkb_active_layout_name": layout_name}]).encode("utf-8")
+            return cp
+
+        with mock.patch.dict(os.environ, {"SWAYSOCK": "/tmp/fake-sway.sock", "CUA_XKB_LAYOUT": ""}, clear=False), \
+             mock.patch.object(km_mod.shutil, "which", side_effect=lambda c: "/usr/bin/swaymsg" if c == "swaymsg" else None):
+            with mock.patch.object(km_mod, "run_cmd", return_value=_fake_sway("Turkish")):
+                km = XkbKeyMapper()
+                self.assertEqual((km.layout, km.variant), ("tr", ""))
+            with mock.patch.object(km_mod, "run_cmd", return_value=_fake_sway("English (US)")):
+                km._last_refresh = 0.0
+                km.maybe_refresh_layout(ttl_s=0.0)
+                self.assertEqual((km.layout, km.variant), ("us", ""))
+            with mock.patch.object(km_mod, "run_cmd", return_value=_fake_sway("English (Dvorak)")):
+                km._last_refresh = 0.0
+                km.maybe_refresh_layout(ttl_s=0.0)
+                self.assertEqual((km.layout, km.variant), ("us", "dvorak"))
+            with mock.patch.object(km_mod, "run_cmd", return_value=_fake_sway("English (UK)")):
+                km._last_refresh = 0.0
+                km.maybe_refresh_layout(ttl_s=0.0)
+                self.assertEqual((km.layout, km.variant), ("gb", ""))
+            # Unknown name must NOT falsely return 'us' or abort; falls through cleanly.
+            with mock.patch.object(km_mod, "run_cmd", return_value=_fake_sway("Klingon")):
+                self.assertIsNone(km_mod.detect_active_xkb_layout())
+
+    def test_paste_restore_delay_and_uinput_coalesce_unmapped(self):
+        with mock.patch.dict(os.environ, {"CUA_PASTE_RESTORE_MS": "420"}, clear=False):
+            self.assertAlmostEqual(get_paste_restore_delay_s(), 0.42)
+        with mock.patch.dict(os.environ, {"CUA_PASTE_RESTORE_MS": "99999"}, clear=False):
+            self.assertAlmostEqual(get_paste_restore_delay_s(), 2.0)
+
+        pasted = []
+        inp = UinputInputBackend.__new__(UinputInputBackend)
+        fake_km = mock.MagicMock()
+        fake_km.char_to_evdev.return_value = None
+        inp._keymap = fake_km
+        fake_cb = mock.MagicMock()
+        fake_cb.available = True
+        inp._clipboard = fake_cb
+        inp._paste_via_clipboard = lambda s: pasted.append(s)
+        inp._send_key = lambda *a, **kw: None
+        inp.type_text("🚀🔥✨", interval_ms=0, press_enter=False, mode="auto")
+        self.assertEqual(pasted, ["🚀🔥✨"], "consecutive unmapped chars must be pasted as one chunk")
 
     def test_process_line_formats_keyerror_readably(self):
         class _BoomDaemon:

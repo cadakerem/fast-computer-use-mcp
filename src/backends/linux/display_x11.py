@@ -20,6 +20,7 @@ from .common import (
     ClipboardManager,
     clamp,
     compute_virtual_screen,
+    get_paste_restore_delay_s,
     get_process_name,
     has_pillow,
     log_err,
@@ -621,9 +622,9 @@ class X11DisplayAndInput:
             time.sleep(0.03)
             try:
                 self.press_key(["ctrl", "v"])
-                time.sleep(0.05)
+                time.sleep(get_paste_restore_delay_s())
             finally:
-                if prev is not None:
+                if prev is not None and self._clipboard.get_text() == text:
                     self._clipboard.set_text(prev)
             if press_enter:
                 self.press_key(["enter"])
@@ -632,21 +633,50 @@ class X11DisplayAndInput:
         self._keymap.maybe_refresh_layout()
         typed_count = 0
         delay_s = interval_ms / 1000.0
+        unmapped_buf: List[str] = []
+
+        def _flush_unmapped() -> None:
+            nonlocal typed_count
+            if not unmapped_buf:
+                return
+            chunk = "".join(unmapped_buf)
+            unmapped_buf.clear()
+            if self._clipboard.available:
+                prev = self._clipboard.get_text()
+                if self._clipboard.set_text(chunk):
+                    time.sleep(0.02)
+                    try:
+                        self.press_key(["ctrl", "v"])
+                        time.sleep(get_paste_restore_delay_s())
+                    finally:
+                        if prev is not None and self._clipboard.get_text() == chunk:
+                            self._clipboard.set_text(prev)
+                    typed_count += len(chunk)
+            else:
+                log_err(f"Skipping {len(chunk)} unmapped character(s) (no clipboard helper available)")
+
         for i, ch in enumerate(text):
             if check_failsafe:
                 try:
                     check_failsafe()
                 except Exception as ex:
                     raise RuntimeError(f"{ex} (typed {typed_count}/{len(text)} characters before abort)")
-            if ch == "\r" and i + 1 < len(text) and text[i + 1] == "\n":
+            if ch == "\r":
+                _flush_unmapped()
+                if i + 1 < len(text) and text[i + 1] == "\n":
+                    continue
+                self.press_key(["enter"])
+                typed_count += 1
+                if delay_s > 0:
+                    time.sleep(delay_s)
                 continue
             if ord(ch) < 0x20 or ord(ch) == 0x7F:
                 if ch not in ("\n", "\t"):
-                    typed_count += 1
                     continue
             # Prefer layout-aware XkbKeyMapper (X11 keycode = evdev + 8) so Shift & AltGr work.
             mapped = self._keymap.char_to_evdev(ch)
             if mapped is not None:
+                _flush_unmapped()
                 ev_kc, mod_ev_kcs = mapped
                 x_kc = ev_kc + 8
                 mod_x_kcs = [m + 8 for m in mod_ev_kcs]
@@ -659,19 +689,12 @@ class X11DisplayAndInput:
                 finally:
                     for mkc in reversed(mod_x_kcs):
                         self._x_key_event(mkc, False)
-            elif self._clipboard.available:
-                prev = self._clipboard.get_text()
-                if self._clipboard.set_text(ch):
-                    time.sleep(0.02)
-                    self.press_key(["ctrl", "v"])
-                    time.sleep(0.05)
-                    if prev is not None:
-                        self._clipboard.set_text(prev)
+                if delay_s > 0:
+                    time.sleep(delay_s)
+                typed_count += 1
             else:
-                log_err(f"Skipping unmapped character U+{ord(ch):04X} (no clipboard helper available)")
-            if delay_s > 0:
-                time.sleep(delay_s)
-            typed_count += 1
+                unmapped_buf.append(ch)
+        _flush_unmapped()
         if press_enter:
             self.press_key(["enter"])
         return {"typedLength": len(text), "pressEnter": bool(press_enter), "mode": mode}

@@ -400,7 +400,7 @@ class GenericWaylandDisplay:
         return [{"index": 0, "name": "default", "primary": True, **p}], dict(p), dict(p)
 
     def get_virtual_screen(self) -> Dict[str, int]:
-        return self.get_monitors(cache_ms=5000)[2]
+        return self.get_monitors(cache_ms=60000)[2]
 
     def get_cursor(self, cache_ms: int = 0) -> Dict[str, int]:
         return {"x": 0, "y": 0}

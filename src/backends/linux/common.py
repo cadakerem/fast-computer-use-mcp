@@ -166,6 +166,16 @@ def clamp(val: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, val))
 
 
+def get_paste_restore_delay_s() -> float:
+    """Delay before restoring prior clipboard text after Ctrl+V (default 350ms)."""
+    raw = os.environ.get("CUA_PASTE_RESTORE_MS", "").strip()
+    try:
+        ms = int(raw) if raw else 350
+    except ValueError:
+        ms = 350
+    return clamp(ms, 50, 2000) / 1000.0
+
+
 def get_process_name(pid: int) -> str:
     """Read short executable name from /proc/<pid>/comm."""
     if not pid or pid <= 0:

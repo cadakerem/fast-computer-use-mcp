@@ -76,6 +76,7 @@ cd fast-computer-use-mcp
 > sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
 > ```
 > **Note on AT-SPI2:** Qt/KDE and Chromium apps expose richer accessibility trees when the desktop session's Accessibility support is enabled (`org.a11y.Status.IsEnabled`). The backend never mutates this system setting.
+> **Note on `mode: "paste"` & X11 multi-layout:** Avoid `mode: "paste"` for passwords or secrets (text may appear in clipboard history managers such as Klipper). Non-text clipboard items (e.g. images) cannot be restored after paste. On multi-layout X11 setups (`us,tr`), set `CUA_XKB_LAYOUT` / `CUA_XKB_VARIANT` if needed. You can tune the post-paste restore delay via `CUA_PASTE_RESTORE_MS` (default `350`).
 
 ## 💻 Usage
 

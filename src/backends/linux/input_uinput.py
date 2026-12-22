@@ -15,7 +15,7 @@ import struct
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from .common import ClipboardManager, clamp, log_err, parse_key_spec, scale_to_uinput_abs
+from .common import ClipboardManager, clamp, get_paste_restore_delay_s, log_err, parse_key_spec, scale_to_uinput_abs
 from .keymap import KEY_ENTER, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_V, XkbKeyMapper
 
 
@@ -436,13 +436,13 @@ class UinputInputBackend:
             self._send_key(KEY_V, False)
             time.sleep(0.01)
             self._send_key(KEY_LEFTCTRL, False)
-            time.sleep(0.06)
+            time.sleep(get_paste_restore_delay_s())
         finally:
             if KEY_V in self._held_keys:
                 self._send_key(KEY_V, False)
             if KEY_LEFTCTRL in self._held_keys:
                 self._send_key(KEY_LEFTCTRL, False)
-            if prev is not None:
+            if prev is not None and self._clipboard.get_text() == text:
                 self._clipboard.set_text(prev)
 
     def type_text(
@@ -470,6 +470,20 @@ class UinputInputBackend:
 
         typed_count = 0
         delay_s = interval_ms / 1000.0
+        unmapped_buf: List[str] = []
+
+        def _flush_unmapped() -> None:
+            nonlocal typed_count
+            if not unmapped_buf:
+                return
+            chunk = "".join(unmapped_buf)
+            unmapped_buf.clear()
+            if self._clipboard.available:
+                self._paste_via_clipboard(chunk)
+                typed_count += len(chunk)
+            else:
+                log_err(f"Skipping {len(chunk)} unmapped character(s) (no clipboard helper available)")
+
         for i, ch in enumerate(text):
             if check_failsafe:
                 try:
@@ -477,6 +491,7 @@ class UinputInputBackend:
                 except Exception as ex:
                     raise RuntimeError(f"{ex} (typed {typed_count}/{len(text)} characters before abort)")
             if ch == "\r":
+                _flush_unmapped()
                 if i + 1 < len(text) and text[i + 1] == "\n":
                     continue
                 self._send_key(KEY_ENTER, True)
@@ -490,11 +505,11 @@ class UinputInputBackend:
             if ord(ch) < 0x20 or ord(ch) == 0x7F:
                 if ch not in ("\n", "\t"):
                     log_err(f"Skipping control character U+{ord(ch):04X}")
-                    typed_count += 1
                     continue
 
             mapping = self._keymap.char_to_evdev(ch)
-            if mapping is not None and mode != "unicode":
+            if mapping is not None:
+                _flush_unmapped()
                 kc, mods = mapping
                 try:
                     for m in mods:
@@ -507,26 +522,11 @@ class UinputInputBackend:
                         self._send_key(m, False)
                 if delay_s > 0:
                     time.sleep(delay_s)
-            elif mapping is not None and mode == "unicode":
-                # uinput cannot inject arbitrary UTF-8 codepoints without XKB mapping;
-                # use mapped key if present, else clipboard fallback for unmapped glyphs.
-                kc, mods = mapping
-                try:
-                    for m in mods:
-                        self._send_key(m, True)
-                    self._send_key(kc, True)
-                    time.sleep(0.002)
-                    self._send_key(kc, False)
-                finally:
-                    for m in reversed(mods):
-                        self._send_key(m, False)
-                if delay_s > 0:
-                    time.sleep(delay_s)
-            elif self._clipboard.available:
-                self._paste_via_clipboard(ch)
+                typed_count += 1
             else:
-                log_err(f"Skipping unmapped character U+{ord(ch):04X} (no clipboard helper available)")
-            typed_count += 1
+                unmapped_buf.append(ch)
+
+        _flush_unmapped()
 
         if press_enter:
             time.sleep(0.015)
