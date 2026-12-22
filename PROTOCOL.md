@@ -81,10 +81,15 @@ This separation allows Windows (`src/WinCuaHelper.cs`), Linux (future X11/Waylan
 
 ## 6. Linux Backend Implementation Notes
 
-When implementing `src/backends/linux/`:
+The universal Linux backend lives in `src/backends/linux/`:
 
-- **Display server detection:** Report `"x11"` or `"wayland"` in `backend_info.displayServer`.
-- **Accessibility:** Prefer **AT-SPI2** (D-Bus) and report `"at-spi2"` in `accessibilityEngine` (report `capabilities.uiTree` / `capabilities.uiInvoke` honestly if unavailable).
-- **X11 backend:** `EWMH`/`XTest`/`xrandr`/`xdotool` (or direct Xlib/XCB) for windows, multi-monitor layout, input injection, and fast capture.
-- **Wayland backend:** `xdg-desktop-portal` (`RemoteDesktop` / `ScreenCast`) or compositor-specific tools (`ydotool`, `grim`, `wtype`) — handle permission prompts cleanly and expose unavailable features via `capabilities`.
-- **Cross-platform testing:** Run `node --test tests/server.test.mjs` against `tests/mock-helper.mjs` on both Windows and Linux CI without needing a live desktop.
+- **`helper.py`:** Protocol v1 daemon entrypoint (`--daemon` / `--once`), auto-selecting display, input, and accessibility adapters.
+- **`common.py`:** `tr-TR` case-insensitive matching, `realpath`-safe `savePath` confinement, Pillow screenshot processing, key combo parser (`ctrl++`), clipboard manager (Klipper / `wl-clipboard` / `xclip` / `xsel`).
+- **`keymap.py`:** `ctypes` `libxkbcommon.so.0` reverse layout mapper with active layout detection (KDE, Hyprland, GNOME, X11, `localectl`) and pure-Python `tr`/`us` fallback.
+- **`input_uinput.py`:** Zero-popup kernel `/dev/uinput` backend with 3 persistent devices (`cua-abs-pointer`, `cua-rel-mouse`, `cua-keyboard`).
+- **`input_portal.py`:** Automatic Wayland fallback via `xdg-desktop-portal` (`RemoteDesktop`) with cached `restore_token` (`0600`).
+- **`display_kde.py`:** KDE Plasma 6 Wayland (`kscreen-doctor -j`, ephemeral KWin D-Bus scripts with guaranteed `unloadScript` cleanup, `spectacle -b -n -f` with Portal fallback).
+- **`display_x11.py`:** Pure `ctypes` `libX11.so.6` + `libXtst.so.6` + `xrandr` backend (zero external tools like `xdotool`).
+- **`display_wayland.py`:** Hyprland (`hyprctl` + `grim`), Sway (`swaymsg` + `grim`), and GNOME/generic Wayland (`Mutter.DisplayConfig` + Portal Screenshot + AT-SPI2 window listing).
+- **`a11y_atspi.py`:** AT-SPI2 tree walker & native `Action` invoke with Wayland origin offset correction.
+- **Cross-platform testing:** Run `node --test tests/server.test.mjs` and `python3 tests/linux_backend.test.py -v`.

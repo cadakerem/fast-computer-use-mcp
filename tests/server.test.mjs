@@ -13,6 +13,20 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const SERVER_PATH = path.join(__dirname, "..", "src", "server.mjs");
 const MOCK_HELPER_PATH = path.join(__dirname, "mock-helper.mjs");
+const LINUX_HELPER_PATH = path.join(__dirname, "..", "src", "backends", "linux", "helper.py");
+
+const REQUIRED_CAPABILITY_FLAGS = [
+  "screenshot",
+  "uiTree",
+  "uiInvoke",
+  "unicodeTyping",
+  "clipboardPaste",
+  "mouseDrag",
+  "openUrl",
+  "launchApp",
+  "failsafe",
+  "releaseAll",
+];
 
 function createMockClient(extraEnv = {}) {
   return new HelperClient({
@@ -23,15 +37,15 @@ function createMockClient(extraEnv = {}) {
   });
 }
 
-function spawnMcpServer(extraEnv = {}) {
+function spawnMcpServer(extraEnv = {}, useDefaultBackend = false) {
+  const env = { ...process.env, ...extraEnv };
+  if (!useDefaultBackend) {
+    env.CUA_HELPER_CMD = process.execPath;
+    env.CUA_HELPER_ARGS = JSON.stringify([MOCK_HELPER_PATH]);
+  }
   const proc = spawn(process.execPath, [SERVER_PATH], {
     stdio: ["pipe", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      CUA_HELPER_CMD: process.execPath,
-      CUA_HELPER_ARGS: JSON.stringify([MOCK_HELPER_PATH]),
-      ...extraEnv,
-    },
+    env,
   });
   const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
   const pending = new Map();
@@ -65,7 +79,6 @@ test("FIFO queue prevents a short queued command from killing a running slow com
   const client = createMockClient();
   try {
     const first = client.call("slow_echo", { value: "first", delayMs: 250 }, 1000);
-    // Queued immediately with a timeout shorter than the first command's runtime.
     const second = client.call("slow_echo", { value: "second", delayMs: 0 }, 100);
 
     const [r1, r2] = await Promise.all([first, second]);
@@ -77,7 +90,7 @@ test("FIFO queue prevents a short queued command from killing a running slow com
   }
 });
 
-test("timeout kills old helper, ignores stale exit, and triggers release_all before next call", async () => {
+test("timeout kills old helper, verifies backend_info before release_all, and ignores stale exit", async () => {
   const client = createMockClient();
   const sentCmds = [];
   const origSendNow = client._sendNow.bind(client);
@@ -93,18 +106,40 @@ test("timeout kills old helper, ignores stale exit, and triggers release_all bef
       /timed out after 80ms/
     );
 
-    // Wait briefly so the old process exit event fires before/during the next call.
     await new Promise((r) => setTimeout(r, 80));
 
+    sentCmds.length = 0;
     const after = await client.call("screen_info", {}, 2000);
     assert.notEqual(after.pid, before.pid, "fresh helper process must be spawned after timeout");
-    assert.ok(sentCmds.includes("release_all"), "release_all must be sent after timeout restart");
+    const biIdx = sentCmds.indexOf("backend_info");
+    const raIdx = sentCmds.indexOf("release_all");
+    assert.ok(biIdx >= 0, "backend_info must be sent after timeout restart");
+    assert.ok(raIdx >= 0, "release_all must be sent after timeout restart");
+    assert.ok(biIdx < raIdx, "backend_info must be verified BEFORE release_all");
   } finally {
     client.close();
   }
 });
 
-test("resolveBackendSpec handles CUA_HELPER_CMD, win32, and missing linux backend", () => {
+test("backend_info.capabilities explicitly defines all 10 boolean flags", async () => {
+  const client = createMockClient();
+  try {
+    const info = await client.getBackendInfo();
+    assert.equal(info.protocolVersion, 1);
+    assert.ok(info.capabilities && typeof info.capabilities === "object");
+    for (const flag of REQUIRED_CAPABILITY_FLAGS) {
+      assert.equal(
+        typeof info.capabilities[flag],
+        "boolean",
+        `capability '${flag}' must be an explicit boolean`
+      );
+    }
+  } finally {
+    client.close();
+  }
+});
+
+test("resolveBackendSpec handles CUA_HELPER_CMD, win32, and linux auto-detection", () => {
   const custom = resolveBackendSpec("linux", {
     CUA_HELPER_CMD: "/opt/custom-cua",
     CUA_HELPER_ARGS: '["--daemon","--debug"]',
@@ -116,10 +151,16 @@ test("resolveBackendSpec handles CUA_HELPER_CMD, win32, and missing linux backen
   assert.ok(win.command.endsWith("WinCuaHelper.exe"));
   assert.deepEqual(win.args, ["--daemon"]);
 
-  assert.throws(
-    () => resolveBackendSpec("linux", {}),
-    /Linux backend not installed yet.*PROTOCOL\.md/
-  );
+  if (fs.existsSync(LINUX_HELPER_PATH)) {
+    const lin = resolveBackendSpec("linux", {});
+    assert.equal(lin.command, "python3");
+    assert.deepEqual(lin.args, [LINUX_HELPER_PATH, "--daemon"]);
+  } else {
+    assert.throws(
+      () => resolveBackendSpec("linux", {}),
+      /Linux backend not installed yet.*PROTOCOL\.md/
+    );
+  }
 });
 
 test("applyWindowTarget supports opaque window_id, Linux hygiene, and legacy hwnd", () => {
@@ -177,16 +218,38 @@ test("MCP server rejects incompatible backend protocolVersion", async () => {
   }
 });
 
-test("MCP server enforces backend capabilities flags", async () => {
-  const server = spawnMcpServer({ MOCK_DISABLE_CAPS: "uiTree,uiInvoke" });
+test("MCP server enforces backend capabilities flags including inside cua_batch", async () => {
+  const server = spawnMcpServer({ MOCK_DISABLE_CAPS: "uiTree,uiInvoke,mouseDrag,clipboardPaste" });
   try {
     await server.send("initialize", { protocolVersion: "2024-11-05" });
-    const res = await server.send("tools/call", {
+    const uiRes = await server.send("tools/call", {
       name: "cua_ui_tree",
       arguments: {},
     });
-    assert.equal(res.result.isError, true);
-    assert.match(res.result.content[0].text, /does not support uiTree/);
+    assert.equal(uiRes.result.isError, true);
+    assert.match(uiRes.result.content[0].text, /does not support uiTree/);
+
+    const batchDrag = await server.send("tools/call", {
+      name: "cua_batch",
+      arguments: {
+        actions: [{ action: "drag", from_x: 0, from_y: 0, to_x: 10, to_y: 10 }],
+        screenshot_after: false,
+      },
+    });
+    const dragBody = JSON.parse(batchDrag.result.content[0].text);
+    assert.equal(dragBody.ok, false);
+    assert.match(dragBody.steps[0].error, /does not support mouseDrag/);
+
+    const batchPaste = await server.send("tools/call", {
+      name: "cua_batch",
+      arguments: {
+        actions: [{ action: "type", text: "merhaba", mode: "paste" }],
+        screenshot_after: false,
+      },
+    });
+    const pasteBody = JSON.parse(batchPaste.result.content[0].text);
+    assert.equal(pasteBody.ok, false);
+    assert.match(pasteBody.steps[0].error, /does not support clipboardPaste/);
   } finally {
     server.close();
   }
@@ -196,7 +259,7 @@ test("MCP server preserves action and batch results when screenshot_after fails,
   const server = spawnMcpServer({ MOCK_FAIL_SCREENSHOT: "1" });
   try {
     const init = await server.send("initialize", { protocolVersion: "2024-11-05" });
-    assert.equal(init.result.serverInfo.version, "1.3.0");
+    assert.equal(init.result.serverInfo.version, "1.4.0");
 
     const click = await server.send("tools/call", {
       name: "cua_mouse_click",

@@ -1,14 +1,14 @@
 # Fast Computer Use MCP
 
 ![License](https://img.shields.io/github/license/cadakerem/fast-computer-use-mcp)
-![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64%20(Linux%20planned)-0078D6?logo=windows)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20(Wayland%20%26%20X11)-0078D6?logo=linux)
 ![Node.js](https://img.shields.io/badge/node-%E2%89%A518-339933?logo=node.js&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)
 
-> A fast, zero-dependency local **Model Context Protocol (MCP)** server for direct desktop GUI control — currently supporting Windows 10/11 (with Linux support on the roadmap), combining UI Automation, Unicode typing, action batching, and smart JPEG/PNG screenshots.
+> A fast, zero-dependency local **Model Context Protocol (MCP)** server for direct desktop GUI control on **Windows 10/11** and **Linux (Wayland & X11)**, combining OS accessibility trees (UI Automation / AT-SPI2), Unicode/Turkish typing, action batching, and smart JPEG/PNG screenshots.
 
 ## ⚡ Features
-- **Zero External Dependencies:** Pure Node.js ESM (`src/server.mjs`) paired with a native C# daemon (`src/WinCuaHelper.cs`) compiled with Windows' built-in .NET Framework `csc.exe`. No third-party npm or Python packages.
+- **Zero External Dependencies:** Pure Node.js ESM (`src/server.mjs`) paired with a native C# daemon on Windows (`src/WinCuaHelper.cs`) and a pure-stdlib Python 3 modular daemon on Linux (`src/backends/linux/helper.py`) using system libraries (`ctypes` for `libxkbcommon`, `libX11`, `libXtst`, plus `gi`/`Atspi`, `Pillow`, D-Bus). No third-party npm or pip packages.
 - **UI Automation First (Turbo Mode):** `cua_snapshot_text` returns both the visible window list and the focused window's UI Automation tree (accelerated with `CacheRequest`) in ~100–300 ms — zero screenshots or image tokens required.
 - **Native Invoke & Click:** `cua_ui_click` focuses the target window and clicks by accessibility query; pass `use_invoke: true` to try native `InvokePattern` first without moving the cursor.
 - **Action Batching:** `cua_batch` chains up to 25 desktop steps (`focus_window`, `click`, `drag`, `scroll`, `type`, `key`, `wait`) in a single MCP round-trip.
@@ -40,7 +40,8 @@ Keeping `WinCuaHelper.exe` alive as a daemon avoids process startup overhead on 
 
 ## 📦 Installation
 
-Prerequisites: **Windows 10 / 11 (x64)**, **Node.js 18+**, and built-in **.NET Framework 4.x** (`csc.exe`).
+### Windows 10 / 11 (x64)
+Prerequisites: **Node.js 18+** and built-in **.NET Framework 4.x** (`csc.exe`).
 
 ```powershell
 # Clone the repository
@@ -51,6 +52,31 @@ cd fast-computer-use-mcp
 .\build.ps1
 ```
 
+### Linux (Wayland & X11)
+Prerequisites: **Node.js 18+** and **Python 3** (auto-detected via `src/backends/linux/helper.py`). No compilation or `pip install` needed.
+
+```bash
+git clone https://github.com/cadakerem/fast-computer-use-mcp.git
+cd fast-computer-use-mcp
+```
+
+#### Linux Compatibility Matrix
+
+| Environment | Screen / Capture | Mouse & Keyboard | Window List / Focus | AT-SPI2 UI Tree | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **KDE Plasma 6 Wayland** *(Kubuntu, Fedora KDE, SteamOS)* | `spectacle` / Portal | `/dev/uinput` or Portal | KWin D-Bus scripting | `gi.repository.Atspi` | **Live-verified** (Kubuntu 26.04, TR-Q) |
+| **X11** *(XFCE, MATE, Cinnamon, Kali, i3, KDE/GNOME X11)* | `libX11` (`XGetImage`) + `xrandr` | `libXtst` (no popup) | EWMH (`libX11`) | `gi.repository.Atspi` | Unit-tested |
+| **Hyprland / Sway** *(wlroots Wayland)* | `grim` / Portal | `/dev/uinput` or Portal | `hyprctl` / `swaymsg` | `gi.repository.Atspi` | Unit-tested |
+| **GNOME Wayland** *(Ubuntu/Fedora Workstation)* | Portal `Screenshot` / `Mutter` | Portal `RemoteDesktop` or `/dev/uinput` | AT-SPI2 list (focus restricted by GNOME) | `gi.repository.Atspi` | Unit-tested |
+
+> **Optional zero-popup Wayland input (`/dev/uinput`):** On fresh Linux distros where your user is not allowed to write to `/dev/uinput`, the backend automatically falls back to `xdg-desktop-portal` (`RemoteDesktop`) with a cached `restore_token`. If you prefer zero-popup kernel input, you can optionally grant your user access via a `uinput` group + udev rule:
+> ```bash
+> sudo groupadd -f uinput && sudo usermod -aG uinput "$USER"
+> echo 'KERNEL=="uinput", GROUP="uinput", MODE="0660", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/99-uinput.rules
+> sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
+> ```
+> **Note on AT-SPI2:** Qt/KDE and Chromium apps expose richer accessibility trees when the desktop session's Accessibility support is enabled (`org.a11y.Status.IsEnabled`). The backend never mutates this system setting.
+
 ## 💻 Usage
 
 Copy `mcp_config.example.json` into your MCP client configuration (for example, your Antigravity plugin's `mcp_config.json`) and replace `<PATH_TO_REPO>` with the full path to this repository.
@@ -60,8 +86,9 @@ To run a custom or Linux backend (see [PROTOCOL.md](PROTOCOL.md)), set `CUA_HELP
 ### Tests
 ```bash
 node --test tests/server.test.mjs
+python3 tests/linux_backend.test.py -v
 ```
-Runs zero-dependency regression tests using `tests/mock-helper.mjs` (FIFO queue, timeout restart + stale-exit guard + `release_all`, `screenshot_after` error preservation, and `window_id` forwarding) on both Windows and Linux.
+Runs zero-dependency regression and contract tests using `tests/mock-helper.mjs` (FIFO queue, timeout restart verifying `backend_info` before `release_all`, all 10 capability flags, `cua_batch` capability checks, `screenshot_after` error preservation, and `window_id` forwarding) plus Linux unit tests (`tr-TR` vectors, `save_path` symlink confinement, `libxkbcommon` Turkish Q keymap, multi-monitor negative coordinates, display parsers, and live `helper.py --once backend_info` contract).
 
 ```json
 {
@@ -107,7 +134,7 @@ Runs zero-dependency regression tests using `tests/mock-helper.mjs` (FIFO queue,
 ## 🗺️ Roadmap
 - [x] Windows 10/11 native C# helper + UI Automation + Unicode typing + action batching
 - [x] Platform-independent Backend Daemon Protocol v1 ([PROTOCOL.md](PROTOCOL.md)), `window_id`, `backend_info`, `CUA_HELPER_CMD`, and cross-platform `node:test` suite
-- [ ] Linux backend (`src/backends/linux/` — X11 / Wayland + AT-SPI2 accessibility bridge)
+- [x] Universal Linux backend (`src/backends/linux/` — KDE Plasma 6 Wayland, X11 `libX11`/`libXtst`, Hyprland/Sway, GNOME/Portal fallback, `libxkbcommon` Turkish Q typing, and AT-SPI2)
 
 ## 🧑‍💻 Developer & Contributions
 Developed by Kerem Barbaros Karnabat ([@cadakerem](https://github.com/cadakerem)).

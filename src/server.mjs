@@ -293,17 +293,17 @@ export class HelperClient {
       if (this.closed) {
         throw new Error("Helper client is closed.");
       }
-      if (this.needsReleaseAll && cmd !== "release_all") {
-        this.needsReleaseAll = false;
-        try {
-          await this._sendNow("release_all", {}, 5000);
-        } catch {}
-      }
       if (cmd === "backend_info") {
         const info = await this._ensureBackendVerified();
         return info;
       }
-      if (cmd !== "release_all") {
+      if (this.needsReleaseAll && cmd !== "release_all") {
+        await this._ensureBackendVerified();
+        this.needsReleaseAll = false;
+        try {
+          await this._sendNow("release_all", {}, 5000);
+        } catch {}
+      } else if (cmd !== "release_all") {
         await this._ensureBackendVerified();
       }
       return this._sendNow(cmd, params, timeoutMs);
@@ -946,6 +946,7 @@ async function executeSingleAction(name, args = {}, defaultSpace = "screen") {
       return helper.call("mouse_up", payload);
     }
     case "drag": {
+      await assertCapability("mouseDrag");
       const from = resolvePoint(args.from_x, args.from_y, space);
       const to = resolvePoint(args.to_x, args.to_y, space);
       const payload = {
@@ -973,11 +974,15 @@ async function executeSingleAction(name, args = {}, defaultSpace = "screen") {
       return helper.call("mouse_scroll", payload);
     }
     case "type": {
+      const mode = args.mode || "auto";
+      if (mode === "paste") {
+        await assertCapability("clipboardPaste");
+      }
       return helper.call("type_text", {
         text: args.text,
         intervalMs: args.interval_ms !== undefined ? args.interval_ms : 5,
         pressEnter: Boolean(args.press_enter),
-        mode: args.mode || "auto",
+        mode,
       });
     }
     case "key": {
@@ -1040,7 +1045,6 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "cua_mouse_drag": {
-      await assertCapability("mouseDrag");
       const res = await executeSingleAction("drag", args);
       return maybeAppendScreenshot(res, args);
     }
@@ -1051,9 +1055,6 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "cua_type_text": {
-      if ((args.mode || "auto") === "paste") {
-        await assertCapability("clipboardPaste");
-      }
       const res = await executeSingleAction("type", args);
       return maybeAppendScreenshot(res, args);
     }
@@ -1263,7 +1264,7 @@ if (isMainEntry()) {
           },
           serverInfo: {
             name: "computer-use",
-            version: "1.3.0",
+            version: "1.4.0",
           },
         });
         return;

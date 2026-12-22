@@ -19,3 +19,7 @@ desktop.ini
 mcp_config.json
 .env
 .env.*
+
+# Python bytecode
+__pycache__/
+*.pyc

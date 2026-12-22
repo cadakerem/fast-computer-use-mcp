@@ -1,0 +1,226 @@
+"""Unit and Protocol v1 contract tests for the universal Linux backend."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC_DIR = os.path.join(REPO_ROOT, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from backends.linux.common import (
+    contains_ignore_case,
+    get_safe_capture_dir,
+    parse_key_spec,
+    parse_layout_from_qdbus_literal,
+    process_screenshot_image,
+    resolve_safe_save_path,
+    scale_to_uinput_abs,
+)
+from backends.linux.display_kde import parse_kscreen_doctor_json
+from backends.linux.display_wayland import (
+    parse_hyprctl_monitors,
+    parse_mutter_display_state,
+    parse_sway_outputs,
+)
+from backends.linux.display_x11 import parse_xrandr_output
+from backends.linux.keymap import KEY_KPPLUS, XkbKeyMapper
+
+
+REQUIRED_CAPS = (
+    "screenshot",
+    "uiTree",
+    "uiInvoke",
+    "unicodeTyping",
+    "clipboardPaste",
+    "mouseDrag",
+    "openUrl",
+    "launchApp",
+    "failsafe",
+    "releaseAll",
+)
+
+
+class CommonTests(unittest.TestCase):
+    def test_turkish_case_insensitive_vectors(self):
+        self.assertTrue(contains_ignore_case("IŞIK", "Işık"))
+        self.assertTrue(contains_ignore_case("Işık", "IŞIK"))
+        self.assertTrue(contains_ignore_case("indir", "İndir"))
+        self.assertTrue(contains_ignore_case("İndir", "indir"))
+        self.assertTrue(contains_ignore_case("KÜÇÜLT", "Küçült"))
+        self.assertTrue(contains_ignore_case("Küçült", "KÜÇÜLT"))
+        self.assertFalse(contains_ignore_case("Kapat", "Aç"))
+
+    def test_parse_key_spec_ctrl_plus_plus(self):
+        self.assertEqual(parse_key_spec("ctrl++"), ["ctrl", "+"])
+        self.assertEqual(parse_key_spec("ctrl+shift+p"), ["ctrl", "shift", "p"])
+        self.assertEqual(parse_key_spec("+"), ["+"])
+        self.assertEqual(parse_key_spec(["Ctrl", "A"]), ["ctrl", "a"])
+
+    def test_resolve_safe_save_path_confines_and_blocks_symlinks(self):
+        safe_dir = get_safe_capture_dir()
+        default_jpg = resolve_safe_save_path(None, use_png=False)
+        self.assertTrue(default_jpg.startswith(safe_dir + os.sep))
+        self.assertTrue(default_jpg.endswith("latest.jpg"))
+
+        sub = resolve_safe_save_path(os.path.join(safe_dir, "nested", "shot.png"), use_png=True)
+        self.assertTrue(sub.startswith(safe_dir + os.sep))
+
+        with self.assertRaises(ValueError):
+            resolve_safe_save_path(os.path.join(safe_dir, "..", "escape.png"), use_png=True)
+
+        with self.assertRaises(ValueError):
+            resolve_safe_save_path("/etc/passwd", use_png=False)
+
+        with tempfile.TemporaryDirectory() as outside:
+            link_path = os.path.join(safe_dir, "evil_link")
+            try:
+                os.symlink(outside, link_path)
+                with self.assertRaises(ValueError):
+                    resolve_safe_save_path(os.path.join(link_path, "out.png"), use_png=True)
+            finally:
+                if os.path.islink(link_path):
+                    os.unlink(link_path)
+
+    def test_multi_monitor_negative_scaling(self):
+        vs = {"x": -1920, "y": 0, "width": 3840, "height": 1080}
+        self.assertEqual(scale_to_uinput_abs(-1920, 0, vs), (0, 0))
+        self.assertEqual(scale_to_uinput_abs(1919, 1079, vs), (32767, 32767))
+        mx, my = scale_to_uinput_abs(0, 540, vs)
+        self.assertGreater(mx, 16300)
+        self.assertLess(mx, 16500)
+        self.assertGreater(my, 16300)
+        self.assertLess(my, 16500)
+
+    def test_screenshot_processing_negative_origin_crop(self):
+        from PIL import Image
+
+        # Virtual screen: left monitor (-100,0,100x80) + right monitor (0,0,100x80)
+        img = Image.new("RGB", (200, 80), (10, 20, 30))
+        for x in range(100, 200):
+            for y in range(80):
+                img.putpixel((x, y), (200, 100, 50))
+        vs = {"x": -100, "y": 0, "width": 200, "height": 80}
+        cap = {"x": 0, "y": 0, "width": 100, "height": 80}
+        res = process_screenshot_image(
+            img, vs, cap, {"x": 50, "y": 40},
+            max_width=0, fmt="png", draw_cursor=True, draw_grid=True,
+        )
+        self.assertEqual(res["imageWidth"], 100)
+        self.assertEqual(res["imageHeight"], 80)
+        self.assertEqual(res["mimeType"], "image/png")
+        self.assertGreater(res["bytes"], 100)
+
+
+class KeymapTests(unittest.TestCase):
+    def test_turkish_q_layout_mapping(self):
+        km = XkbKeyMapper(layout="tr", variant="")
+        for ch in ("ç", "ğ", "ı", "i", "İ", "ö", "ş", "ü", "Ç", "Ğ", "Ö", "Ş", "Ü"):
+            hit = km.char_to_evdev(ch)
+            self.assertIsNotNone(hit, f"Turkish char {ch!r} must map to evdev keycode")
+        self.assertEqual(km.key_name_to_evdev("+"), KEY_KPPLUS)
+
+    def test_us_layout_mapping(self):
+        km = XkbKeyMapper(layout="us", variant="")
+        for ch in ("a", "Z", "0", " ", "\n"):
+            self.assertIsNotNone(km.char_to_evdev(ch))
+        self.assertEqual(km.key_name_to_evdev("+"), KEY_KPPLUS)
+
+    def test_qdbus_layout_parser(self):
+        raw = '[Argument: a(sss) {[Argument: (sss) "us", "", "English"], [Argument: (sss) "tr", "", "Turkish"]}]'
+        self.assertEqual(parse_layout_from_qdbus_literal(raw, "1"), ("tr", ""))
+
+
+class DisplayParserTests(unittest.TestCase):
+    def test_kscreen_doctor_parser(self):
+        raw = json.dumps({
+            "outputs": [
+                {"name": "DP-1", "connected": True, "enabled": True, "priority": 2, "pos": {"x": -1920, "y": 0}, "size": {"width": 1920, "height": 1080}},
+                {"name": "LVDS-1", "connected": True, "enabled": True, "priority": 1, "pos": {"x": 0, "y": 0}, "size": {"width": 1366, "height": 768}},
+                {"name": "HDMI-1", "connected": False, "enabled": False, "priority": 3, "pos": {"x": 0, "y": 0}, "size": {"width": 1920, "height": 1080}},
+            ]
+        })
+        mons, prim, vs = parse_kscreen_doctor_json(raw)
+        self.assertEqual(len(mons), 2)
+        self.assertEqual(prim["width"], 1366)
+        self.assertEqual(vs, {"x": -1920, "y": 0, "width": 3286, "height": 1080})
+
+    def test_xrandr_parser(self):
+        raw = """Screen 0: minimum 8 x 8
+DP-1 connected primary 1920x1080+0+0 (normal left inverted right) 527mm x 296mm
+HDMI-1 connected 1280x720+1920+0 500mm x 300mm
+VGA-1 disconnected (normal left inverted right)
+"""
+        mons, prim, vs = parse_xrandr_output(raw)
+        self.assertEqual(len(mons), 2)
+        self.assertEqual(prim, {"x": 0, "y": 0, "width": 1920, "height": 1080})
+        self.assertEqual(vs, {"x": 0, "y": 0, "width": 3200, "height": 1080})
+
+    def test_hyprctl_parser(self):
+        raw = json.dumps([
+            {"name": "eDP-1", "x": 0, "y": 0, "width": 2560, "height": 1600, "scale": 2.0, "focused": True},
+        ])
+        mons, prim, vs = parse_hyprctl_monitors(raw)
+        self.assertEqual(len(mons), 1)
+        self.assertEqual(prim, {"x": 0, "y": 0, "width": 1280, "height": 800})
+        self.assertEqual(vs, prim)
+
+    def test_sway_parser(self):
+        raw = json.dumps([
+            {"name": "DP-2", "active": True, "focused": True, "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}},
+            {"name": "DP-3", "active": False, "focused": False, "rect": {"x": 1920, "y": 0, "width": 1920, "height": 1080}},
+        ])
+        mons, prim, _vs = parse_sway_outputs(raw)
+        self.assertEqual(len(mons), 1)
+        self.assertEqual(prim["width"], 1920)
+
+    def test_mutter_parser(self):
+        state = (
+            1,
+            [
+                (("eDP-1", "BOE", "0x1", "0"), [("1920x1080@60", 1920, 1080, 60.0, 1.0, [1.0, 1.5], {"is-current": True})], {}),
+            ],
+            [
+                (0, 0, 1.0, 0, True, [("eDP-1", "BOE", "0x1", "0")], {}),
+            ],
+            {},
+        )
+        mons, prim, vs = parse_mutter_display_state(state)
+        self.assertEqual(len(mons), 1)
+        self.assertEqual(prim, {"x": 0, "y": 0, "width": 1920, "height": 1080})
+        self.assertEqual(vs, prim)
+
+
+class ProtocolContractTests(unittest.TestCase):
+    def test_helper_once_backend_info_contract(self):
+        helper_py = os.path.join(REPO_ROOT, "src", "backends", "linux", "helper.py")
+        proc = subprocess.run(
+            [sys.executable, helper_py, "--once", json.dumps({"id": 7, "cmd": "backend_info"})],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        msg = json.loads(proc.stdout.strip())
+        self.assertEqual(msg["id"], 7)
+        self.assertTrue(msg["ok"])
+        info = msg["result"]
+        self.assertEqual(info["protocolVersion"], 1)
+        self.assertEqual(info["platform"], "linux")
+        self.assertIn("displayServer", info)
+        self.assertIn("accessibilityEngine", info)
+        caps = info["capabilities"]
+        for k in REQUIRED_CAPS:
+            self.assertIn(k, caps)
+            self.assertIsInstance(caps[k], bool)
+
+
+if __name__ == "__main__":
+    unittest.main()

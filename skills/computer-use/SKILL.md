@@ -1,11 +1,11 @@
 ---
 name: computer-use
-description: Direct Windows desktop GUI automation using the computer-use MCP server (fast JPEG/PNG screenshots, batched actions, mouse clicks/drags/scroll, Unicode/Turkish keyboard typing, hotkeys with hold_ms, window management, and Windows UI Automation). Use when the user asks to operate native Windows apps directly (such as Autodesk Maya, Blender, editors, or dialogs) with mouse and keyboard.
+description: Direct Windows and Linux (Wayland & X11) desktop GUI automation using the computer-use MCP server (fast JPEG/PNG screenshots, batched actions, mouse clicks/drags/scroll, Unicode/Turkish keyboard typing, hotkeys with hold_ms, window management, and UI Automation / AT-SPI2). Use when the user asks to operate native desktop apps directly (such as Autodesk Maya, Blender, editors, browsers, or dialogs) with mouse and keyboard.
 ---
 
-# Windows Computer Use
+# Desktop Computer Use (Windows & Linux)
 
-You have direct access to the Windows desktop through the `computer-use` MCP tools (`cua_*`).
+You have direct access to the local desktop through the `computer-use` MCP tools (`cua_*`).
 
 ## Turbo / Low-Latency Workflow (Default — Fewest Turns)
 

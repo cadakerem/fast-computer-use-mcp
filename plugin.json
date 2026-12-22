@@ -1,8 +1,8 @@
 {
   "name": "computer-use",
   "displayName": "Fast Computer Use MCP",
-  "version": "1.3.0",
-  "description": "Fast, zero-dependency local desktop GUI automation MCP server with a platform-independent backend protocol (Windows UI Automation daemon included; Linux backend ready).",
+  "version": "1.4.0",
+  "description": "Fast, zero-dependency local desktop GUI automation MCP server with a platform-independent backend protocol (Windows UI Automation + Universal Linux Wayland/X11/AT-SPI2 backends included).",
   "author": {
     "name": "cadakerem"
   },
