@@ -16,13 +16,16 @@ if SRC_DIR not in sys.path:
 
 from backends.linux.common import (
     contains_ignore_case,
+    create_exclusive_private_file,
     get_safe_capture_dir,
     parse_key_spec,
     parse_layout_from_qdbus_literal,
+    predict_portal_request_path,
     process_screenshot_image,
     resolve_safe_save_path,
     scale_to_uinput_abs,
 )
+from backends.linux.helper import _process_line
 from backends.linux.display_kde import parse_kscreen_doctor_json
 from backends.linux.display_wayland import (
     parse_hyprctl_monitors,
@@ -116,6 +119,52 @@ class CommonTests(unittest.TestCase):
         self.assertEqual(res["imageHeight"], 80)
         self.assertEqual(res["mimeType"], "image/png")
         self.assertGreater(res["bytes"], 100)
+        # Saved screenshot must be private (0600)
+        mode = os.stat(res["savedPath"]).st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
+    def test_private_capture_dir_and_exclusive_file(self):
+        safe_dir = get_safe_capture_dir()
+        st = os.lstat(safe_dir)
+        self.assertEqual(st.st_uid, os.getuid())
+        self.assertEqual(st.st_mode & 0o077, 0)
+
+        p = os.path.join(safe_dir, "test-excl.tmp")
+        if os.path.exists(p):
+            os.unlink(p)
+        try:
+            create_exclusive_private_file(p, b"secret")
+            self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
+            with self.assertRaises(FileExistsError):
+                create_exclusive_private_file(p, b"overwrite")
+        finally:
+            if os.path.exists(p):
+                os.unlink(p)
+
+    def test_huge_region_is_clamped_to_virtual_screen(self):
+        from PIL import Image
+
+        img = Image.new("RGB", (200, 100), (10, 20, 30))
+        vs = {"x": 0, "y": 0, "width": 200, "height": 100}
+        res = process_screenshot_image(
+            img, vs, {"x": -500, "y": -500, "width": 40000, "height": 40000},
+            {"x": 10, "y": 10}, max_width=0, fmt="png", draw_cursor=False,
+        )
+        self.assertEqual(res["captureRect"], vs)
+        self.assertEqual(res["imageWidth"], 200)
+        self.assertEqual(res["imageHeight"], 100)
+
+        with self.assertRaises(ValueError):
+            process_screenshot_image(
+                img, vs, {"x": 500, "y": 500, "width": 100, "height": 100},
+                {"x": 0, "y": 0}, max_width=0, fmt="png",
+            )
+
+    def test_predict_portal_request_path(self):
+        self.assertEqual(
+            predict_portal_request_path(":1.42", "abc123"),
+            "/org/freedesktop/portal/desktop/request/1_42/abc123",
+        )
 
 
 class KeymapTests(unittest.TestCase):
@@ -131,6 +180,34 @@ class KeymapTests(unittest.TestCase):
         for ch in ("a", "Z", "0", " ", "\n"):
             self.assertIsNotNone(km.char_to_evdev(ch))
         self.assertEqual(km.key_name_to_evdev("+"), KEY_KPPLUS)
+
+    def test_german_and_turkish_key_102nd_and_no_control_chars(self):
+        for layout in ("de", "tr"):
+            km = XkbKeyMapper(layout=layout, variant="")
+            if km.engine != "libxkbcommon":
+                continue
+            for ch in ("<", ">", "|"):
+                self.assertIsNotNone(km.char_to_evdev(ch), f"{layout}: {ch!r} must map")
+            for ctrl in ("\x1b", "\x08", "\x7f", "\x01"):
+                self.assertIsNone(km.char_to_evdev(ctrl), f"{layout}: control char {ctrl!r} must not map")
+
+    def test_us_layout_shift_symbols(self):
+        km = XkbKeyMapper(layout="us", variant="")
+        if km.engine == "libxkbcommon":
+            for ch in ("@", "!", ":", "_"):
+                hit = km.char_to_evdev(ch)
+                self.assertIsNotNone(hit, f"us: {ch!r} must map")
+                self.assertTrue(len(hit[1]) > 0, f"us: {ch!r} must require Shift modifier")
+
+    def test_process_line_formats_keyerror_readably(self):
+        class _BoomDaemon:
+            def dispatch(self, _cmd, _req):
+                raise KeyError("missing_field")
+
+        out = json.loads(_process_line(_BoomDaemon(), json.dumps({"id": 9, "cmd": "boom"})))
+        self.assertFalse(out["ok"])
+        self.assertIn("KeyError", out["error"])
+        self.assertIn("missing_field", out["error"])
 
     def test_qdbus_layout_parser(self):
         raw = '[Argument: a(sss) {[Argument: (sss) "us", "", "English"], [Argument: (sss) "tr", "", "Turkish"]}]'
@@ -220,6 +297,8 @@ class ProtocolContractTests(unittest.TestCase):
         for k in REQUIRED_CAPS:
             self.assertIn(k, caps)
             self.assertIsInstance(caps[k], bool)
+        self.assertIn("windowGeometry", caps)
+        self.assertIsInstance(caps["windowGeometry"], bool)
 
 
 if __name__ == "__main__":

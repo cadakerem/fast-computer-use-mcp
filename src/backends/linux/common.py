@@ -49,10 +49,74 @@ def contains_ignore_case(haystack: Optional[str], needle: Optional[str]) -> bool
 
 
 def get_safe_capture_dir() -> str:
-    """Return canonical <tempdir>/antigravity-cua directory path."""
-    safe_dir = os.path.realpath(os.path.join(tempfile.gettempdir(), "antigravity-cua"))
-    os.makedirs(safe_dir, exist_ok=True)
-    return safe_dir
+    """Return a private (0700, owner-verified) capture directory for the current user."""
+    uid = os.getuid()
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_runtime and os.path.isabs(xdg_runtime) and os.path.isdir(xdg_runtime) and not os.path.islink(xdg_runtime):
+        try:
+            st_rt = os.lstat(xdg_runtime)
+            if st_rt.st_uid == uid:
+                safe_dir = os.path.join(os.path.realpath(xdg_runtime), "antigravity-cua")
+            else:
+                safe_dir = os.path.join(os.path.realpath(tempfile.gettempdir()), f"antigravity-cua-{uid}")
+        except OSError:
+            safe_dir = os.path.join(os.path.realpath(tempfile.gettempdir()), f"antigravity-cua-{uid}")
+    else:
+        safe_dir = os.path.join(os.path.realpath(tempfile.gettempdir()), f"antigravity-cua-{uid}")
+
+    if os.path.islink(safe_dir):
+        raise PermissionError(f"Unsafe symlink capture directory: {safe_dir}")
+    if not os.path.exists(safe_dir):
+        os.makedirs(safe_dir, mode=0o700, exist_ok=True)
+    st = os.lstat(safe_dir)
+    if not os.path.isdir(safe_dir) or os.path.islink(safe_dir):
+        raise PermissionError(f"Capture path is not a real directory: {safe_dir}")
+    if st.st_uid != uid:
+        raise PermissionError(f"Capture directory is not owned by current user (uid={uid}): {safe_dir}")
+    if (st.st_mode & 0o077) != 0:
+        os.chmod(safe_dir, 0o700)
+    return os.path.realpath(safe_dir)
+
+
+def write_private_file(path: str, data: bytes) -> None:
+    """Write bytes to path with 0600 permissions, refusing symlinks."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def create_exclusive_private_file(path: str, data: bytes) -> None:
+    """Atomically create a brand-new file with 0600 permissions (O_EXCL | O_NOFOLLOW)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
+def has_pillow() -> bool:
+    try:
+        from PIL import Image  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def predict_portal_request_path(unique_name: str, handle_token: str) -> str:
+    """Compute xdg-desktop-portal Request object path before calling the portal method."""
+    sender = (unique_name or "").lstrip(":").replace(".", "_")
+    return f"/org/freedesktop/portal/desktop/request/{sender}/{handle_token}"
 
 
 def _resolve_with_nonexistent_tail(target: str) -> str:
@@ -241,8 +305,23 @@ def process_screenshot_image(
 
     vx = int(virtual_screen.get("x", 0))
     vy = int(virtual_screen.get("y", 0))
+    vw = max(1, int(virtual_screen.get("width", virtual_img.size[0])))
+    vh = max(1, int(virtual_screen.get("height", virtual_img.size[1])))
     cx = int(capture_rect["x"])
     cy = int(capture_rect["y"])
+
+    # Clamp requested capture rect inside virtual screen bounds to avoid MemoryError on huge regions.
+    clamped_l = max(vx, cx)
+    clamped_t = max(vy, cy)
+    clamped_r = min(vx + vw, cx + cw)
+    clamped_b = min(vy + vh, cy + ch)
+    if clamped_r <= clamped_l or clamped_b <= clamped_t:
+        raise ValueError("Capture region lies outside virtual screen bounds.")
+    cx, cy = clamped_l, clamped_t
+    cw, ch = clamped_r - clamped_l, clamped_b - clamped_t
+    capture_rect = {"x": cx, "y": cy, "width": cw, "height": ch}
+
+    resample_lanczos = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
 
     img = virtual_img.convert("RGB")
     img_w, img_h = img.size
@@ -255,15 +334,15 @@ def process_screenshot_image(
 
     if left != 0 or top != 0 or right != img_w or bottom != img_h:
         # Handle scale mismatches (e.g. fractional HiDPI screenshot buffer).
-        sx_buf = img_w / max(1, int(virtual_screen.get("width", img_w)))
-        sy_buf = img_h / max(1, int(virtual_screen.get("height", img_h)))
+        sx_buf = img_w / vw
+        sy_buf = img_h / vh
         box_l = max(0, min(img_w - 1, round(left * sx_buf)))
         box_t = max(0, min(img_h - 1, round(top * sy_buf)))
         box_r = max(box_l + 1, min(img_w, round(right * sx_buf)))
         box_b = max(box_t + 1, min(img_h, round(bottom * sy_buf)))
         cropped = img.crop((box_l, box_t, box_r, box_b))
         if cropped.size != (cw, ch):
-            cropped = cropped.resize((cw, ch), Image.Resampling.LANCZOS)
+            cropped = cropped.resize((cw, ch), resample_lanczos)
         img = cropped
 
     if draw_grid:
@@ -278,7 +357,7 @@ def process_screenshot_image(
     if max_width > 0 and cw > max_width:
         target_w = int(max_width)
         target_h = max(1, round(ch * max_width / cw))
-        img = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        img = img.resize((target_w, target_h), resample_lanczos)
 
     buf = io.BytesIO()
     if use_png:
@@ -289,8 +368,7 @@ def process_screenshot_image(
         mime_type = "image/jpeg"
 
     img_bytes = buf.getvalue()
-    with open(resolved_path, "wb") as f:
-        f.write(img_bytes)
+    write_private_file(resolved_path, img_bytes)
 
     return {
         "captureRect": {"x": cx, "y": cy, "width": cw, "height": ch},
@@ -372,15 +450,33 @@ class ClipboardManager:
         if self._backend == "klipper":
             res = run_cmd(["qdbus6", "org.kde.klipper", "/klipper", "setClipboardContents", text], timeout=1.5)
             return res.returncode == 0
-        if self._backend == "wl-clipboard":
-            res = run_cmd(["wl-copy"], timeout=1.5, input_bytes=text.encode("utf-8"))
-            return res.returncode == 0
-        if self._backend == "xclip":
-            res = run_cmd(["xclip", "-selection", "clipboard", "-i"], timeout=1.5, input_bytes=text.encode("utf-8"))
-            return res.returncode == 0
-        if self._backend == "xsel":
-            res = run_cmd(["xsel", "--clipboard", "--input"], timeout=1.5, input_bytes=text.encode("utf-8"))
-            return res.returncode == 0
+        if self._backend in ("wl-clipboard", "xclip", "xsel"):
+            if self._backend == "wl-clipboard":
+                cmd = ["wl-copy"]
+            elif self._backend == "xclip":
+                cmd = ["xclip", "-selection", "clipboard", "-i"]
+            else:
+                cmd = ["xsel", "--clipboard", "--input"]
+            try:
+                # Close stdout/stderr so backgrounded clipboard forks never block pipe reads.
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                assert proc.stdin is not None
+                proc.stdin.write(text.encode("utf-8"))
+                proc.stdin.close()
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    # Clipboard daemons often stay alive serving requests until overwritten.
+                    pass
+                return True
+            except Exception:
+                return False
         return False
 
 

@@ -21,12 +21,13 @@ from .common import (
     clamp,
     compute_virtual_screen,
     get_process_name,
+    has_pillow,
     log_err,
     match_window,
     parse_key_spec,
     run_cmd,
 )
-from .keymap import char_to_keysym, key_name_to_keysym
+from .keymap import XkbKeyMapper, char_to_keysym, key_name_to_keysym
 
 
 def parse_xrandr_output(text: str) -> Tuple[List[Dict[str, Any]], Dict[str, int], Dict[str, int]]:
@@ -122,18 +123,26 @@ class _XClientMessageEvent(ctypes.Structure):
 class X11DisplayAndInput:
     """Combined X11 display, window manager (EWMH), screenshot, and XTest input backend."""
 
-    def __init__(self, clipboard: ClipboardManager) -> None:
+    def __init__(self, clipboard: ClipboardManager, keymap: Optional[XkbKeyMapper] = None) -> None:
         self.display_server = "x11"
         self.compositor = "x11"
         self.name = "xtest"
         self._clipboard = clipboard
+        self._keymap = keymap or XkbKeyMapper()
         self._x11 = None
         self._xtst = None
         self._dpy = None
         self._root = 0
+        self._error_handler_cb = None
+        self._held_keys: set[int] = set()
+        self._held_buttons: set[int] = set()
+        self._screen_cache: Tuple[float, Tuple[List[Dict[str, Any]], Dict[str, int], Dict[str, int]]] = (
+            0.0, ([], {"x": 0, "y": 0, "width": 1920, "height": 1080}, {"x": 0, "y": 0, "width": 1920, "height": 1080})
+        )
         self.can_screenshot = False
         self.can_input = False
         self.can_failsafe = False
+        self.has_window_geometry = True
         self._init_libs()
         atexit.register(self.close)
 
@@ -196,6 +205,13 @@ class X11DisplayAndInput:
         x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         x11.XKeysymToKeycode.restype = ctypes.c_ubyte
         x11.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+        x11.XSetErrorHandler.restype = ctypes.c_void_p
+
+        # Install non-fatal Xlib error handler so BadWindow during window close never exits the daemon.
+        err_handler_t = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        self._error_handler_cb = err_handler_t(lambda _dpy, _ev: 0)
+        x11.XSetErrorHandler(self._error_handler_cb)
 
         dpy = x11.XOpenDisplay(None)
         if not dpy:
@@ -206,7 +222,7 @@ class X11DisplayAndInput:
         self._dpy = dpy
         self._screen = x11.XDefaultScreen(dpy)
         self._root = x11.XRootWindow(dpy, self._screen)
-        self.can_screenshot = True
+        self.can_screenshot = has_pillow()
         self.can_failsafe = True
 
         xtst_path = ctypes.util.find_library("Xtst") or "libXtst.so.6"
@@ -277,20 +293,27 @@ class X11DisplayAndInput:
         return ""
 
     def get_monitors(self, cache_ms: int = 0) -> Tuple[List[Dict[str, Any]], Dict[str, int], Dict[str, int]]:
+        now = time.monotonic()
+        if cache_ms > 0 and self._screen_cache[1][0] and (now - self._screen_cache[0]) * 1000.0 < cache_ms:
+            return self._screen_cache[1]
         if shutil.which("xrandr"):
             res = run_cmd(["xrandr", "--query"], timeout=2.0)
             if res.returncode == 0 and res.stdout:
                 monitors, primary, vs = parse_xrandr_output(res.stdout.decode("utf-8", errors="replace"))
                 if monitors:
-                    return monitors, primary, vs
+                    parsed = (monitors, primary, vs)
+                    self._screen_cache = (now, parsed)
+                    return parsed
         w = self._x11.XDisplayWidth(self._dpy, self._screen) if self._x11 and self._dpy else 1920
         h = self._x11.XDisplayHeight(self._dpy, self._screen) if self._x11 and self._dpy else 1080
         mon = [{"index": 0, "name": "default", "primary": True, "x": 0, "y": 0, "width": int(w), "height": int(h)}]
         prim = {"x": 0, "y": 0, "width": int(w), "height": int(h)}
-        return mon, prim, dict(prim)
+        parsed = (mon, prim, dict(prim))
+        self._screen_cache = (now, parsed)
+        return parsed
 
     def get_virtual_screen(self) -> Dict[str, int]:
-        return self.get_monitors()[2]
+        return self.get_monitors(cache_ms=2000)[2]
 
     def get_cursor(self, cache_ms: int = 0) -> Dict[str, int]:
         if not self._x11 or not self._dpy:
@@ -434,12 +457,27 @@ class X11DisplayAndInput:
         self._x11.XFlush(self._dpy)
         return {"x": int(x), "y": int(y)}
 
+    def _x_button_event(self, btn: int, down: bool) -> None:
+        self._xtst.XTestFakeButtonEvent(self._dpy, btn, 1 if down else 0, 0)
+        self._x11.XFlush(self._dpy)
+        if down:
+            self._held_buttons.add(btn)
+        else:
+            self._held_buttons.discard(btn)
+
+    def _x_key_event(self, kc: int, down: bool) -> None:
+        self._xtst.XTestFakeKeyEvent(self._dpy, kc, 1 if down else 0, 0)
+        self._x11.XFlush(self._dpy)
+        if down:
+            self._held_keys.add(kc)
+        else:
+            self._held_keys.discard(kc)
+
     def mouse_down(self, button: str = "left", x: Optional[int] = None, y: Optional[int] = None) -> Dict[str, Any]:
         if x is not None and y is not None:
             self.move(int(x), int(y))
             time.sleep(0.01)
-        self._xtst.XTestFakeButtonEvent(self._dpy, self._btn_num(button), 1, 0)
-        self._x11.XFlush(self._dpy)
+        self._x_button_event(self._btn_num(button), True)
         cur = self.get_cursor()
         return {"button": button, "action": "down", "x": cur["x"], "y": cur["y"]}
 
@@ -447,8 +485,7 @@ class X11DisplayAndInput:
         if x is not None and y is not None:
             self.move(int(x), int(y))
             time.sleep(0.01)
-        self._xtst.XTestFakeButtonEvent(self._dpy, self._btn_num(button), 0, 0)
-        self._x11.XFlush(self._dpy)
+        self._x_button_event(self._btn_num(button), False)
         cur = self.get_cursor()
         return {"button": button, "action": "up", "x": cur["x"], "y": cur["y"]}
 
@@ -531,12 +568,11 @@ class X11DisplayAndInput:
         if x is not None and y is not None:
             self.move(int(x), int(y))
             time.sleep(0.01)
-        d = int(delta)
+        d = clamp(int(delta), -100, 100)
         btn = (6 if d < 0 else 7) if horizontal else (4 if d > 0 else 5)
         for _ in range(abs(d)):
-            self._xtst.XTestFakeButtonEvent(self._dpy, btn, 1, 0)
-            self._xtst.XTestFakeButtonEvent(self._dpy, btn, 0, 0)
-        self._x11.XFlush(self._dpy)
+            self._x_button_event(btn, True)
+            self._x_button_event(btn, False)
         cur = self.get_cursor()
         return {"delta": d, "horizontal": bool(horizontal), "x": cur["x"], "y": cur["y"]}
 
@@ -593,6 +629,7 @@ class X11DisplayAndInput:
                 self.press_key(["enter"])
             return {"typedLength": len(text), "pressEnter": bool(press_enter), "mode": mode}
 
+        self._keymap.maybe_refresh_layout()
         typed_count = 0
         delay_s = interval_ms / 1000.0
         for i, ch in enumerate(text):
@@ -603,26 +640,43 @@ class X11DisplayAndInput:
                     raise RuntimeError(f"{ex} (typed {typed_count}/{len(text)} characters before abort)")
             if ch == "\r" and i + 1 < len(text) and text[i + 1] == "\n":
                 continue
-            ks = char_to_keysym(ch)
-            kc = self._keysym_to_keycode(ks)
-            if kc:
-                need_shift = ch.isupper()
-                sh_kc = self._keysym_to_keycode(0xFFE1) if need_shift else 0
-                if sh_kc:
-                    self._xtst.XTestFakeKeyEvent(self._dpy, sh_kc, 1, 0)
-                self._xtst.XTestFakeKeyEvent(self._dpy, kc, 1, 0)
-                self._xtst.XTestFakeKeyEvent(self._dpy, kc, 0, 0)
-                if sh_kc:
-                    self._xtst.XTestFakeKeyEvent(self._dpy, sh_kc, 0, 0)
-                self._x11.XFlush(self._dpy)
-            elif self._clipboard.available:
-                prev = self._clipboard.get_text()
-                if self._clipboard.set_text(ch):
-                    time.sleep(0.02)
-                    self.press_key(["ctrl", "v"])
-                    time.sleep(0.03)
-                    if prev is not None:
-                        self._clipboard.set_text(prev)
+            # Prefer layout-aware XkbKeyMapper (X11 keycode = evdev + 8) so Shift & AltGr work.
+            mapped = self._keymap.char_to_evdev(ch)
+            if mapped is not None:
+                ev_kc, mod_ev_kcs = mapped
+                x_kc = ev_kc + 8
+                mod_x_kcs = [m + 8 for m in mod_ev_kcs]
+                try:
+                    for mkc in mod_x_kcs:
+                        self._x_key_event(mkc, True)
+                    self._x_key_event(x_kc, True)
+                    time.sleep(0.002)
+                    self._x_key_event(x_kc, False)
+                finally:
+                    for mkc in reversed(mod_x_kcs):
+                        self._x_key_event(mkc, False)
+            else:
+                ks = char_to_keysym(ch)
+                kc = self._keysym_to_keycode(ks)
+                if kc:
+                    need_shift = ch.isupper()
+                    sh_kc = self._keysym_to_keycode(0xFFE1) if need_shift else 0
+                    try:
+                        if sh_kc:
+                            self._x_key_event(sh_kc, True)
+                        self._x_key_event(kc, True)
+                        self._x_key_event(kc, False)
+                    finally:
+                        if sh_kc:
+                            self._x_key_event(sh_kc, False)
+                elif self._clipboard.available:
+                    prev = self._clipboard.get_text()
+                    if self._clipboard.set_text(ch):
+                        time.sleep(0.02)
+                        self.press_key(["ctrl", "v"])
+                        time.sleep(0.05)
+                        if prev is not None:
+                            self._clipboard.set_text(prev)
             if delay_s > 0:
                 time.sleep(delay_s)
             typed_count += 1
@@ -632,16 +686,32 @@ class X11DisplayAndInput:
 
     def release_all(self) -> Dict[str, Any]:
         released_keys: List[int] = []
+        released_buttons: List[str] = []
         if not self._x11 or not self._xtst or not self._dpy:
             return {"released": True, "releasedKeys": [], "releasedButtons": []}
+        # Release any keys/buttons tracked as held by this daemon.
+        for kc in list(self._held_keys):
+            try:
+                self._x_key_event(kc, False)
+                released_keys.append(kc)
+            except Exception:
+                self._held_keys.discard(kc)
+        rev_btn = {1: "left", 2: "middle", 3: "right"}
+        for btn in list(self._held_buttons):
+            try:
+                self._x_button_event(btn, False)
+                released_buttons.append(rev_btn.get(btn, str(btn)))
+            except Exception:
+                self._held_buttons.discard(btn)
+        # Also release any OS-level stuck modifier keys via XQueryKeymap.
         keymap = ctypes.create_string_buffer(32)
         self._x11.XQueryKeymap(self._dpy, keymap)
         raw = keymap.raw
-        # Only release currently held modifier keysyms
         for ks in (0xFFE1, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB, 0xFFEC):
             kc = self._keysym_to_keycode(ks)
             if 0 < kc < 256 and (raw[kc >> 3] & (1 << (kc & 7))):
                 self._xtst.XTestFakeKeyEvent(self._dpy, kc, 0, 0)
-                released_keys.append(kc)
+                if kc not in released_keys:
+                    released_keys.append(kc)
         self._x11.XFlush(self._dpy)
-        return {"released": True, "releasedKeys": released_keys, "releasedButtons": []}
+        return {"released": True, "releasedKeys": released_keys, "releasedButtons": released_buttons}

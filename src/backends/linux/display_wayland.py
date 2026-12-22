@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .common import compute_virtual_screen, get_process_name, get_safe_capture_dir, log_err, match_window, run_cmd
+from .common import compute_virtual_screen, get_process_name, get_safe_capture_dir, has_pillow, log_err, match_window, run_cmd
 from .display_kde import capture_portal_screenshot_image
 
 
@@ -139,21 +140,32 @@ class HyprlandDisplay:
     def __init__(self) -> None:
         self.display_server = "wayland"
         self.compositor = "hyprland"
-        self.can_screenshot = bool(shutil.which("grim"))
+        self.can_screenshot = has_pillow() and bool(shutil.which("grim"))
         self.can_failsafe = bool(shutil.which("hyprctl"))
+        self.has_window_geometry = True
+        self._screen_cache: Tuple[float, Tuple[List[Dict[str, Any]], Dict[str, int], Dict[str, int]]] = (
+            0.0, ([], {"x": 0, "y": 0, "width": 1920, "height": 1080}, {"x": 0, "y": 0, "width": 1920, "height": 1080})
+        )
 
     def get_monitors(self, cache_ms: int = 0) -> Tuple[List[Dict[str, Any]], Dict[str, int], Dict[str, int]]:
+        now = time.monotonic()
+        if cache_ms > 0 and self._screen_cache[1][0] and (now - self._screen_cache[0]) * 1000.0 < cache_ms:
+            return self._screen_cache[1]
         res = run_cmd(["hyprctl", "monitors", "-j"], timeout=2.0)
         if res.returncode == 0 and res.stdout:
-            return parse_hyprctl_monitors(res.stdout.decode("utf-8", errors="replace"))
+            parsed = parse_hyprctl_monitors(res.stdout.decode("utf-8", errors="replace"))
+            self._screen_cache = (now, parsed)
+            return parsed
         img = self.capture_desktop_image()
         w, h = img.size
         m = [{"index": 0, "name": "default", "primary": True, "x": 0, "y": 0, "width": w, "height": h}]
         p = {"x": 0, "y": 0, "width": w, "height": h}
-        return m, p, dict(p)
+        parsed = (m, p, dict(p))
+        self._screen_cache = (now, parsed)
+        return parsed
 
     def get_virtual_screen(self) -> Dict[str, int]:
-        return self.get_monitors()[2]
+        return self.get_monitors(cache_ms=2000)[2]
 
     def get_cursor(self, cache_ms: int = 0) -> Dict[str, int]:
         res = run_cmd(["hyprctl", "cursorpos", "-j"], timeout=1.0)
@@ -207,7 +219,17 @@ class HyprlandDisplay:
         res = run_cmd(["hyprctl", "dispatch", "focuswindow", f"address:{addr}"], timeout=2.0)
         if res.returncode != 0:
             raise RuntimeError(f"Failed to focus window: {target['title']}")
-        target["focused"] = True
+        time.sleep(0.05)
+        ra = run_cmd(["hyprctl", "activewindow", "-j"], timeout=1.0)
+        focused = False
+        if ra.returncode == 0 and ra.stdout:
+            try:
+                focused = str(json.loads(ra.stdout.decode("utf-8", errors="replace")).get("address", "")) == addr
+            except Exception:
+                pass
+        target["focused"] = focused
+        if not focused:
+            raise RuntimeError(f"Failed to focus window: {target['title']}")
         return target
 
     def capture_desktop_image(self) -> Any:
@@ -223,21 +245,32 @@ class SwayDisplay:
     def __init__(self) -> None:
         self.display_server = "wayland"
         self.compositor = "sway"
-        self.can_screenshot = bool(shutil.which("grim"))
+        self.can_screenshot = has_pillow() and bool(shutil.which("grim"))
         self.can_failsafe = False
+        self.has_window_geometry = True
+        self._screen_cache: Tuple[float, Tuple[List[Dict[str, Any]], Dict[str, int], Dict[str, int]]] = (
+            0.0, ([], {"x": 0, "y": 0, "width": 1920, "height": 1080}, {"x": 0, "y": 0, "width": 1920, "height": 1080})
+        )
 
     def get_monitors(self, cache_ms: int = 0) -> Tuple[List[Dict[str, Any]], Dict[str, int], Dict[str, int]]:
+        now = time.monotonic()
+        if cache_ms > 0 and self._screen_cache[1][0] and (now - self._screen_cache[0]) * 1000.0 < cache_ms:
+            return self._screen_cache[1]
         res = run_cmd(["swaymsg", "-t", "get_outputs"], timeout=2.0)
         if res.returncode == 0 and res.stdout:
-            return parse_sway_outputs(res.stdout.decode("utf-8", errors="replace"))
+            parsed = parse_sway_outputs(res.stdout.decode("utf-8", errors="replace"))
+            self._screen_cache = (now, parsed)
+            return parsed
         img = self.capture_desktop_image()
         w, h = img.size
         m = [{"index": 0, "name": "default", "primary": True, "x": 0, "y": 0, "width": w, "height": h}]
         p = {"x": 0, "y": 0, "width": w, "height": h}
-        return m, p, dict(p)
+        parsed = (m, p, dict(p))
+        self._screen_cache = (now, parsed)
+        return parsed
 
     def get_virtual_screen(self) -> Dict[str, int]:
-        return self.get_monitors()[2]
+        return self.get_monitors(cache_ms=2000)[2]
 
     def get_cursor(self, cache_ms: int = 0) -> Dict[str, int]:
         return {"x": 0, "y": 0}
@@ -298,8 +331,12 @@ class GenericWaylandDisplay:
         self.display_server = "wayland"
         self.compositor = os.environ.get("XDG_CURRENT_DESKTOP", "wayland").lower()
         self._get_atspi_windows = get_atspi_windows
-        self.can_screenshot = bool(shutil.which("grim") or shutil.which("gnome-screenshot") or self._has_portal_screenshot())
+        self.can_screenshot = has_pillow() and bool(shutil.which("grim") or shutil.which("gnome-screenshot") or self._has_portal_screenshot())
         self.can_failsafe = False
+        self.has_window_geometry = False
+        self._screen_cache: Tuple[float, Tuple[List[Dict[str, Any]], Dict[str, int], Dict[str, int]]] = (
+            0.0, ([], {"x": 0, "y": 0, "width": 1920, "height": 1080}, {"x": 0, "y": 0, "width": 1920, "height": 1080})
+        )
 
     def _has_portal_screenshot(self) -> bool:
         try:
@@ -322,6 +359,9 @@ class GenericWaylandDisplay:
             return False
 
     def get_monitors(self, cache_ms: int = 0) -> Tuple[List[Dict[str, Any]], Dict[str, int], Dict[str, int]]:
+        now = time.monotonic()
+        if cache_ms > 0 and self._screen_cache[1][0] and (now - self._screen_cache[0]) * 1000.0 < cache_ms:
+            return self._screen_cache[1]
         try:
             from gi.repository import Gio
 
@@ -339,23 +379,27 @@ class GenericWaylandDisplay:
             )
             monitors, primary, vs = parse_mutter_display_state(res.unpack())
             if monitors:
-                return monitors, primary, vs
+                parsed = (monitors, primary, vs)
+                self._screen_cache = (now, parsed)
+                return parsed
         except Exception:
             pass
-        if self.can_screenshot:
+        if self.can_screenshot and cache_ms == 0:
             try:
                 img = self.capture_desktop_image()
                 w, h = img.size
                 m = [{"index": 0, "name": "default", "primary": True, "x": 0, "y": 0, "width": w, "height": h}]
                 p = {"x": 0, "y": 0, "width": w, "height": h}
-                return m, p, dict(p)
+                parsed = (m, p, dict(p))
+                self._screen_cache = (now, parsed)
+                return parsed
             except Exception as ex:
                 log_err(f"GenericWayland monitor fallback failed: {ex}")
         p = {"x": 0, "y": 0, "width": 1920, "height": 1080}
         return [{"index": 0, "name": "default", "primary": True, **p}], dict(p), dict(p)
 
     def get_virtual_screen(self) -> Dict[str, int]:
-        return self.get_monitors()[2]
+        return self.get_monitors(cache_ms=5000)[2]
 
     def get_cursor(self, cache_ms: int = 0) -> Dict[str, int]:
         return {"x": 0, "y": 0}

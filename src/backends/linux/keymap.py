@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import time
 from typing import Dict, List, Optional, Tuple
 
 from .common import log_err, parse_layout_from_qdbus_literal, run_cmd
@@ -333,7 +334,27 @@ def detect_active_xkb_layout() -> Tuple[str, str]:
         except Exception:
             pass
 
-    # 2. Hyprland
+    # 2. Sway
+    if os.environ.get("SWAYSOCK") and shutil.which("swaymsg"):
+        try:
+            res = run_cmd(["swaymsg", "-t", "get_inputs"], timeout=1.0)
+            if res.returncode == 0:
+                data = json.loads(res.stdout.decode("utf-8", errors="replace"))
+                for inp in data:
+                    if inp.get("type") == "keyboard" and inp.get("xkb_active_layout_name"):
+                        name = str(inp.get("xkb_active_layout_name", "")).lower()
+                        if "turkish" in name:
+                            return ("tr", "f" if "(f)" in name else "")
+                        if "german" in name:
+                            return ("de", "")
+                        if "french" in name:
+                            return ("fr", "")
+                        if "english" in name:
+                            return ("us", "")
+        except Exception:
+            pass
+
+    # 3. Hyprland
     if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
         try:
             res = run_cmd(["hyprctl", "devices", "-j"], timeout=1.0)
@@ -341,7 +362,15 @@ def detect_active_xkb_layout() -> Tuple[str, str]:
                 data = json.loads(res.stdout.decode("utf-8", errors="replace"))
                 for kb in data.get("keyboards", []):
                     if kb.get("main") and kb.get("active_keymap"):
-                        # Fallback to localectl if only human name is returned
+                        name = str(kb.get("active_keymap", "")).lower()
+                        if "turkish" in name:
+                            return ("tr", "f" if "(f)" in name else "")
+                        if "german" in name:
+                            return ("de", "")
+                        if "french" in name:
+                            return ("fr", "")
+                        if "english" in name:
+                            return ("us", "")
                         break
         except Exception:
             pass
@@ -418,9 +447,28 @@ class XkbKeyMapper:
             self.variant = variant or ""
 
         self._char_map: Dict[str, Tuple[int, Tuple[int, ...]]] = {}
+        self._explicit_layout = layout is not None
+        self._last_refresh = time.monotonic()
         self._lib_loaded = self._build_from_libxkbcommon()
         if not self._lib_loaded:
             self._build_fallback()
+
+    def maybe_refresh_layout(self, ttl_s: float = 2.0) -> None:
+        """Re-detect active layout periodically if not explicitly pinned."""
+        if self._explicit_layout:
+            return
+        now = time.monotonic()
+        if (now - self._last_refresh) < ttl_s:
+            return
+        self._last_refresh = now
+        new_layout, new_variant = detect_active_xkb_layout()
+        if (new_layout, new_variant) != (self.layout, self.variant):
+            self.layout = new_layout
+            self.variant = new_variant
+            self._char_map = {}
+            self._lib_loaded = self._build_from_libxkbcommon()
+            if not self._lib_loaded:
+                self._build_fallback()
 
     @property
     def engine(self) -> str:
@@ -493,12 +541,10 @@ class XkbKeyMapper:
 
             buf = ctypes.create_string_buffer(32)
             # Prefer main keyboard block over numpad so digits/operators don't hit numpad unnecessarily.
-            key_order = list(range(1, 58)) + [KEY_102ND] + list(range(58, 249))
+            key_order = list(range(1, 58)) + [KEY_102ND] + [kc for kc in range(58, 249) if kc != KEY_102ND]
             for mask, mods in combos:
                 lib.xkb_state_update_mask(state, mask, 0, 0, 0, 0, 0)
                 for ev_code in key_order:
-                    if ev_code == KEY_102ND and ev_code in range(58, 249):
-                        continue
                     xkb_kc = ev_code + 8
                     n = lib.xkb_state_key_get_utf8(state, xkb_kc, buf, len(buf))
                     if n <= 0:
@@ -507,7 +553,12 @@ class XkbKeyMapper:
                         s = buf.value.decode("utf-8")
                     except UnicodeDecodeError:
                         continue
-                    if len(s) == 1 and s not in self._char_map:
+                    if len(s) != 1:
+                        continue
+                    cp = ord(s)
+                    if cp < 0x20 or cp == 0x7F:
+                        continue
+                    if s not in self._char_map:
                         self._char_map[s] = (ev_code, mods)
 
             self._char_map.setdefault("\n", (KEY_ENTER, ()))

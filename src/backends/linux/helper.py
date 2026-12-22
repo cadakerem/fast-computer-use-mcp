@@ -75,7 +75,7 @@ class LinuxCuaDaemon:
         has_x11 = bool(os.environ.get("DISPLAY")) and not has_wayland
 
         if has_x11 or session_type == "x11":
-            x11 = X11DisplayAndInput(self.clipboard)
+            x11 = X11DisplayAndInput(self.clipboard, keymap=self.keymap)
             self.display = x11
             if x11.can_input:
                 self.input = x11
@@ -133,6 +133,7 @@ class LinuxCuaDaemon:
             "launchApp": True,
             "failsafe": bool(getattr(self.display, "can_failsafe", False)),
             "releaseAll": bool(has_input),
+            "windowGeometry": bool(getattr(self.display, "has_window_geometry", False)),
         }
 
     def _backend_info(self) -> Dict[str, Any]:
@@ -300,6 +301,7 @@ class LinuxCuaDaemon:
         if cmd == "type_text":
             self._check_failsafe(req)
             inp = self._require_input()
+            self.keymap.maybe_refresh_layout()
             return inp.type_text(
                 text=str(req.get("text", "")),
                 interval_ms=int(req.get("intervalMs", 5)),
@@ -334,7 +336,7 @@ class LinuxCuaDaemon:
                 control_type=str(req.get("controlType", "")),
                 only_interactive=bool(req.get("onlyInteractive", True)),
             )
-            return {
+            out_tree: Dict[str, Any] = {
                 "windowId": target["windowId"] if target else "",
                 "windowTitle": target["title"] if target else matched_title,
                 "count": len(elements),
@@ -342,6 +344,9 @@ class LinuxCuaDaemon:
                 "elapsedMs": elapsed_ms,
                 "elements": elements,
             }
+            if not self.a11y.is_enabled:
+                out_tree["warning"] = "org.a11y.Status.IsEnabled is false; Qt/Chromium apps may expose empty accessibility trees."
+            return out_tree
 
         if cmd == "ui_click":
             self._check_failsafe(req)
@@ -379,6 +384,10 @@ class LinuxCuaDaemon:
 
             if "center" not in target_info:
                 raise RuntimeError("Target UI element does not have clickable screen bounds.")
+            if not getattr(self.display, "has_window_geometry", False):
+                raise RuntimeError(
+                    "Coordinate-based ui_click refused because compositor window geometry is unavailable on this Wayland session (use use_invoke: true)."
+                )
             if target and not target.get("focused"):
                 self.display.focus_window({"windowId": target["windowId"]})
             cx, cy = int(target_info["center"]["x"]), int(target_info["center"]["y"])
@@ -422,7 +431,7 @@ class LinuxCuaDaemon:
                 only_interactive=True,
             )
             elapsed_ms = round((time.monotonic() - t0) * 1000)
-            return {
+            snap_out: Dict[str, Any] = {
                 "foreground": fg_win,
                 "targetWindowId": target["windowId"] if target else "",
                 "targetTitle": target["title"] if target else matched_title,
@@ -432,6 +441,9 @@ class LinuxCuaDaemon:
                 "elapsedMs": elapsed_ms,
                 "elements": elements,
             }
+            if not self.a11y.is_enabled:
+                snap_out["warning"] = "org.a11y.Status.IsEnabled is false; Qt/Chromium apps may expose empty accessibility trees."
+            return snap_out
 
         if cmd == "open_url":
             self._check_failsafe(req)
@@ -525,10 +537,17 @@ def _process_line(daemon: LinuxCuaDaemon, line: str) -> str:
         result = daemon.dispatch(cmd, req)
         return json.dumps({"id": req_id, "ok": True, "result": result}, ensure_ascii=False)
     except Exception as ex:
-        return json.dumps({"id": req_id, "ok": False, "error": str(ex)}, ensure_ascii=False)
+        msg = f"{type(ex).__name__}: {ex}" if isinstance(ex, KeyError) or not str(ex) else str(ex)
+        return json.dumps({"id": req_id, "ok": False, "error": msg}, ensure_ascii=False)
 
 
 def main(argv: List[str]) -> int:
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     daemon = LinuxCuaDaemon()
 
     def _shutdown(_signum: int, _frame: Any) -> None:

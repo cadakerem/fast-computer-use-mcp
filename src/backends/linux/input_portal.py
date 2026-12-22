@@ -14,7 +14,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from .common import ClipboardManager, clamp, log_err, parse_key_spec
+from .common import ClipboardManager, clamp, log_err, parse_key_spec, predict_portal_request_path
 from .keymap import KEY_ENTER, KEY_LEFTCTRL, KEY_V, XkbKeyMapper, char_to_keysym, key_name_to_keysym
 
 
@@ -99,22 +99,11 @@ class PortalInputBackend:
         except OSError as ex:
             log_err(f"Could not save portal restore_token: {ex}")
 
-    def _portal_request(self, iface: str, method: str, args_variant: Any, timeout_s: float = 60.0) -> Tuple[int, Dict[str, Any]]:
+    def _portal_request(self, iface: str, method: str, args_variant: Any, handle_token: str, timeout_s: float = 60.0) -> Tuple[int, Dict[str, Any]]:
         from gi.repository import Gio, GLib
 
         assert self._bus is not None
-        res_var = self._bus.call_sync(
-            PORTAL_BUS,
-            PORTAL_PATH,
-            iface,
-            method,
-            args_variant,
-            GLib.VariantType("(o)"),
-            Gio.DBusCallFlags.NONE,
-            5000,
-            None,
-        )
-        req_path = res_var.unpack()[0]
+        predicted_path = predict_portal_request_path(self._bus.get_unique_name(), handle_token)
         done = threading.Event()
         holder: Dict[str, Any] = {"code": 2, "results": {}}
 
@@ -124,16 +113,40 @@ class PortalInputBackend:
             holder["results"] = dict(results)
             done.set()
 
+        # Subscribe BEFORE calling the portal method to eliminate Response signal race.
         sub_id = self._bus.signal_subscribe(
             PORTAL_BUS,
             PORTAL_REQ,
             "Response",
-            req_path,
+            predicted_path,
             None,
             Gio.DBusSignalFlags.NONE,
             _on_response,
         )
         try:
+            res_var = self._bus.call_sync(
+                PORTAL_BUS,
+                PORTAL_PATH,
+                iface,
+                method,
+                args_variant,
+                GLib.VariantType("(o)"),
+                Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+            )
+            req_path = res_var.unpack()[0]
+            if req_path != predicted_path:
+                self._bus.signal_unsubscribe(sub_id)
+                sub_id = self._bus.signal_subscribe(
+                    PORTAL_BUS,
+                    PORTAL_REQ,
+                    "Response",
+                    req_path,
+                    None,
+                    Gio.DBusSignalFlags.NONE,
+                    _on_response,
+                )
             ctx = GLib.MainContext.default()
             deadline = time.monotonic() + timeout_s
             while not done.is_set() and time.monotonic() < deadline:
@@ -161,13 +174,15 @@ class PortalInputBackend:
                 "handle_token": GLib.Variant("s", tok),
                 "session_handle_token": GLib.Variant("s", sess_tok),
             },)),
+            handle_token=tok,
         )
         if code != 0 or "session_handle" not in results:
             raise RuntimeError("xdg-desktop-portal RemoteDesktop CreateSession denied or failed.")
         session_path = str(results["session_handle"])
 
+        sel_tok = uuid.uuid4().hex
         sel_opts: Dict[str, Any] = {
-            "handle_token": GLib.Variant("s", uuid.uuid4().hex),
+            "handle_token": GLib.Variant("s", sel_tok),
             "types": GLib.Variant("u", 3),  # keyboard (1) | pointer (2)
             "persist_mode": GLib.Variant("u", 2),  # persist until revoked
         }
@@ -179,31 +194,36 @@ class PortalInputBackend:
             PORTAL_RD,
             "SelectDevices",
             GLib.Variant("(oa{sv})", (session_path, sel_opts)),
+            handle_token=sel_tok,
         )
         if code != 0:
             raise RuntimeError("xdg-desktop-portal RemoteDesktop SelectDevices failed.")
 
         # Request ScreenCast monitor source so NotifyPointerMotionAbsolute has a stream id.
         try:
+            sc_tok = uuid.uuid4().hex
             self._portal_request(
                 PORTAL_SC,
                 "SelectSources",
                 GLib.Variant("(oa{sv})", (session_path, {
-                    "handle_token": GLib.Variant("s", uuid.uuid4().hex),
+                    "handle_token": GLib.Variant("s", sc_tok),
                     "types": GLib.Variant("u", 1),  # monitor
                     "multiple": GLib.Variant("b", False),
                 })),
+                handle_token=sc_tok,
                 timeout_s=10.0,
             )
         except Exception as ex:
             log_err(f"ScreenCast SelectSources optional step failed: {ex}")
 
+        start_tok = uuid.uuid4().hex
         code, start_res = self._portal_request(
             PORTAL_RD,
             "Start",
             GLib.Variant("(osa{sv})", (session_path, "", {
-                "handle_token": GLib.Variant("s", uuid.uuid4().hex),
+                "handle_token": GLib.Variant("s", start_tok),
             })),
+            handle_token=start_tok,
             timeout_s=120.0,
         )
         if code != 0:

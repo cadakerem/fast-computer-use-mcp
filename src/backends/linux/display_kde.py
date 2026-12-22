@@ -12,7 +12,17 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from .common import compute_virtual_screen, get_process_name, get_safe_capture_dir, log_err, match_window, run_cmd
+from .common import (
+    compute_virtual_screen,
+    create_exclusive_private_file,
+    get_process_name,
+    get_safe_capture_dir,
+    has_pillow,
+    log_err,
+    match_window,
+    predict_portal_request_path,
+    run_cmd,
+)
 
 
 KWIN_BRIDGE_PATH = "/org/antigravity/cua/KWinBridge"
@@ -80,21 +90,7 @@ def capture_portal_screenshot_image() -> Any:
 
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     tok = uuid.uuid4().hex
-    res_var = bus.call_sync(
-        "org.freedesktop.portal.Desktop",
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Screenshot",
-        "Screenshot",
-        GLib.Variant("(sa{sv})", ("", {
-            "handle_token": GLib.Variant("s", tok),
-            "interactive": GLib.Variant("b", False),
-        })),
-        GLib.VariantType("(o)"),
-        Gio.DBusCallFlags.NONE,
-        5000,
-        None,
-    )
-    req_path = res_var.unpack()[0]
+    predicted_path = predict_portal_request_path(bus.get_unique_name(), tok)
     done = threading.Event()
     holder: Dict[str, Any] = {"code": 2, "results": {}}
 
@@ -104,16 +100,43 @@ def capture_portal_screenshot_image() -> Any:
         holder["results"] = dict(results)
         done.set()
 
+    # Subscribe BEFORE calling Screenshot so fast responses cannot race and be lost.
     sub_id = bus.signal_subscribe(
         "org.freedesktop.portal.Desktop",
         "org.freedesktop.portal.Request",
         "Response",
-        req_path,
+        predicted_path,
         None,
         Gio.DBusSignalFlags.NONE,
         _on_response,
     )
     try:
+        res_var = bus.call_sync(
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Screenshot",
+            "Screenshot",
+            GLib.Variant("(sa{sv})", ("", {
+                "handle_token": GLib.Variant("s", tok),
+                "interactive": GLib.Variant("b", False),
+            })),
+            GLib.VariantType("(o)"),
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        req_path = res_var.unpack()[0]
+        if req_path != predicted_path:
+            bus.signal_unsubscribe(sub_id)
+            sub_id = bus.signal_subscribe(
+                "org.freedesktop.portal.Desktop",
+                "org.freedesktop.portal.Request",
+                "Response",
+                req_path,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                _on_response,
+            )
         ctx = GLib.MainContext.default()
         deadline = time.monotonic() + 15.0
         while not done.is_set() and time.monotonic() < deadline:
@@ -221,8 +244,7 @@ class KWinBridge:
 
         loaded = False
         try:
-            with open(script_path, "w", encoding="utf-8") as f:
-                f.write(wrapped_js)
+            create_exclusive_private_file(script_path, wrapped_js.encode("utf-8"))
 
             res = self._bus.call_sync(
                 "org.kde.KWin",
@@ -309,8 +331,9 @@ class KdeWaylandDisplay:
         self._screen_cache: Tuple[float, Tuple[List[Dict[str, Any]], Dict[str, int], Dict[str, int]]] = (
             0.0, ([], {"x": 0, "y": 0, "width": 1920, "height": 1080}, {"x": 0, "y": 0, "width": 1920, "height": 1080})
         )
-        self.can_screenshot = bool(shutil.which("spectacle")) or self._has_portal_screenshot()
+        self.can_screenshot = has_pillow() and (bool(shutil.which("spectacle")) or self._has_portal_screenshot())
         self.can_failsafe = True
+        self.has_window_geometry = True
 
     def _has_portal_screenshot(self) -> bool:
         try:
@@ -379,6 +402,7 @@ for (var i = 0; i < wins.length; i++) {
   var title = String(w.caption || "").trim();
   if (title.length === 0) continue;
   var g = w.frameGeometry;
+  var cg = w.clientGeometry || g;
   var gw = Math.round(g.width);
   var gh = Math.round(g.height);
   if (gw <= 0 || gh <= 0) continue;
@@ -392,6 +416,8 @@ for (var i = 0; i < wins.length; i++) {
     y: Math.round(g.y),
     width: gw,
     height: gh,
+    clientX: Math.round(cg.x),
+    clientY: Math.round(cg.y),
     minimized: Boolean(w.minimized),
     focused: (idStr === activeId)
   });
@@ -415,6 +441,8 @@ __cuaReport({ windows: arr });
                 "y": int(w.get("y", 0)),
                 "width": int(w.get("width", 0)),
                 "height": int(w.get("height", 0)),
+                "clientX": int(w.get("clientX", w.get("x", 0))),
+                "clientY": int(w.get("clientY", w.get("y", 0))),
                 "minimized": bool(w.get("minimized", False)),
                 "focused": bool(w.get("focused", False)),
             })

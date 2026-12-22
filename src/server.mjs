@@ -218,7 +218,17 @@ export class HelperClient {
         oldProc.stdin.end();
       } catch {}
       try {
-        oldProc.kill();
+        oldProc.kill("SIGTERM");
+        const killTimer = setTimeout(() => {
+          try {
+            if (oldProc.exitCode === null && oldProc.signalCode === null) {
+              oldProc.kill("SIGKILL");
+            }
+          } catch {}
+        }, 1500);
+        if (typeof killTimer.unref === "function") {
+          killTimer.unref();
+        }
       } catch {}
     }
   }
@@ -563,7 +573,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        delta: { type: "integer", description: "Number of wheel ticks (positive = up/right, negative = down/left)." },
+        delta: { type: "integer", minimum: -100, maximum: 100, description: "Number of wheel ticks (positive = up/right, negative = down/left)." },
         x: { type: "number" },
         y: { type: "number" },
         horizontal: { type: "boolean", default: false },
@@ -681,7 +691,7 @@ export const TOOLS = [
               modifiers: { type: "array", items: { type: "string" } },
               steps: { type: "integer", minimum: 1, maximum: 200 },
               duration_ms: { type: "integer", minimum: 0, maximum: 5000 },
-              delta: { type: "integer" },
+              delta: { type: "integer", minimum: -100, maximum: 100 },
               horizontal: { type: "boolean" },
               text: { type: "string" },
               interval_ms: { type: "integer", minimum: 0, maximum: 500 },

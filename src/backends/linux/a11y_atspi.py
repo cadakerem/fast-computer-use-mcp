@@ -72,7 +72,28 @@ class AtspiAdapter:
         self._Atspi = None
         self.available = False
         self.can_invoke = False
+        self.is_enabled = False
         self._init()
+
+    def _read_a11y_enabled(self) -> bool:
+        try:
+            from gi.repository import Gio, GLib
+
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            res = bus.call_sync(
+                "org.a11y.Bus",
+                "/org/a11y/bus",
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                GLib.Variant("(ss)", ("org.a11y.Status", "IsEnabled")),
+                GLib.VariantType("(v)"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            return bool(res.unpack()[0])
+        except Exception:
+            return False
 
     def _init(self) -> None:
         try:
@@ -86,6 +107,7 @@ class AtspiAdapter:
                 self._Atspi = Atspi
                 self.available = True
                 self.can_invoke = True
+                self.is_enabled = self._read_a11y_enabled()
         except Exception as ex:
             log_err(f"AT-SPI2 unavailable: {ex}")
 
@@ -205,11 +227,11 @@ class AtspiAdapter:
         return best_node, best_title
 
     def _compute_wayland_offset(self, root: Any, target_window: Optional[Dict[str, Any]]) -> Tuple[int, int]:
-        """Apply compositor window origin when AT-SPI reports root extents at (0, 0) on Wayland."""
+        """Apply compositor client origin when AT-SPI reports root extents at (0, 0) on Wayland."""
         if not target_window or self._Atspi is None:
             return (0, 0)
-        wx = int(target_window.get("x", 0))
-        wy = int(target_window.get("y", 0))
+        wx = int(target_window.get("clientX", target_window.get("x", 0)))
+        wy = int(target_window.get("clientY", target_window.get("y", 0)))
         if wx == 0 and wy == 0:
             return (0, 0)
         try:
@@ -345,7 +367,7 @@ class AtspiAdapter:
         return elements, matched_nodes, truncated, matched_title, elapsed_ms
 
     def invoke_element(self, node: Any) -> bool:
-        """Invoke default/click action via AT-SPI Action interface."""
+        """Invoke a known safe action via AT-SPI Action interface (never blindly runs action 0)."""
         try:
             action_iface = node.get_action_iface()
             if action_iface is None:
@@ -353,12 +375,14 @@ class AtspiAdapter:
             n = int(action_iface.get_n_actions())
             if n <= 0:
                 return False
-            chosen = 0
+            chosen = -1
             for idx in range(n):
                 aname = (action_iface.get_action_name(idx) or "").strip().lower()
                 if aname in _INVOKE_ACTION_PRIORITY:
                     chosen = idx
                     break
+            if chosen < 0:
+                return False
             return bool(action_iface.do_action(chosen))
         except Exception as ex:
             log_err(f"AT-SPI invoke failed: {ex}")
