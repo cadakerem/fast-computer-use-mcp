@@ -487,7 +487,13 @@ class UinputInputBackend:
                 typed_count += 1
                 continue
 
-            mapping = None if mode == "unicode" and not self._clipboard.available else self._keymap.char_to_evdev(ch)
+            if ord(ch) < 0x20 or ord(ch) == 0x7F:
+                if ch not in ("\n", "\t"):
+                    log_err(f"Skipping control character U+{ord(ch):04X}")
+                    typed_count += 1
+                    continue
+
+            mapping = self._keymap.char_to_evdev(ch)
             if mapping is not None and mode != "unicode":
                 kc, mods = mapping
                 try:

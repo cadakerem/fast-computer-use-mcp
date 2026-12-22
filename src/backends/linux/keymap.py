@@ -315,8 +315,11 @@ def key_name_to_keysym(name: str) -> Optional[int]:
     return None
 
 
-def detect_active_xkb_layout() -> Tuple[str, str]:
-    """Detect active (layout, variant) across KDE, Hyprland, GNOME, X11, and localectl."""
+def detect_active_xkb_layout() -> Optional[Tuple[str, str]]:
+    """Detect active (layout, variant) across KDE, Sway, Hyprland, GNOME, X11, and localectl.
+
+    Returns None when no method succeeds so callers can preserve their existing layout.
+    """
     env_layout = os.environ.get("CUA_XKB_LAYOUT", "").strip()
     if env_layout:
         return (env_layout, os.environ.get("CUA_XKB_VARIANT", "").strip())
@@ -350,7 +353,7 @@ def detect_active_xkb_layout() -> Tuple[str, str]:
                         if "french" in name:
                             return ("fr", "")
                         if "english" in name:
-                            return ("us", "")
+                            return None
         except Exception:
             pass
 
@@ -370,7 +373,7 @@ def detect_active_xkb_layout() -> Tuple[str, str]:
                         if "french" in name:
                             return ("fr", "")
                         if "english" in name:
-                            return ("us", "")
+                            return None
                         break
         except Exception:
             pass
@@ -421,7 +424,7 @@ def detect_active_xkb_layout() -> Tuple[str, str]:
         except Exception:
             pass
 
-    return ("us", "")
+    return None
 
 
 class _XkbRuleNames(ctypes.Structure):
@@ -439,7 +442,8 @@ class XkbKeyMapper:
 
     def __init__(self, layout: Optional[str] = None, variant: Optional[str] = None) -> None:
         if layout is None:
-            det_layout, det_variant = detect_active_xkb_layout()
+            detected = detect_active_xkb_layout()
+            det_layout, det_variant = detected if detected is not None else ("us", "")
             self.layout = det_layout
             self.variant = det_variant if variant is None else variant
         else:
@@ -453,7 +457,7 @@ class XkbKeyMapper:
         if not self._lib_loaded:
             self._build_fallback()
 
-    def maybe_refresh_layout(self, ttl_s: float = 2.0) -> None:
+    def maybe_refresh_layout(self, ttl_s: float = 10.0) -> None:
         """Re-detect active layout periodically if not explicitly pinned."""
         if self._explicit_layout:
             return
@@ -461,7 +465,10 @@ class XkbKeyMapper:
         if (now - self._last_refresh) < ttl_s:
             return
         self._last_refresh = now
-        new_layout, new_variant = detect_active_xkb_layout()
+        detected = detect_active_xkb_layout()
+        if detected is None:
+            return
+        new_layout, new_variant = detected
         if (new_layout, new_variant) != (self.layout, self.variant):
             self.layout = new_layout
             self.variant = new_variant

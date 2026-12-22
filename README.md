@@ -15,7 +15,7 @@
 - **Smart Hybrid Screenshots:** Defaults to fast JPEG (`max_width: 1024`, `quality: 78`) and switches to lossless PNG or cropped `region` captures for dense UIs and tiny icons, with automatic `coordinate_space: "image"` mapping.
 - **True Unicode / Turkish Typing:** Uses layout-aware hardware keys in `auto` mode with Win32 `KEYEVENTF_UNICODE` fallback (or explicit `mode: "unicode"` / `mode: "paste"`) so Turkish (`ç, ğ, ı, İ, ö, ş, ü`) and international characters type accurately.
 - **3D Viewport Friendly:** Supports modifier drags (`Alt+Left/Middle/Right`) and `hold_ms` (`10–5000 ms`) for Maya, Blender, and custom-drawn canvases.
-- **Failsafe & Safe Capture Paths:** Moving the physical mouse cursor to `(0, 0)` triggers `FAILSAFE_TRIGGERED` at command start and inside typing, drag, and repeat loops. Custom `save_path` values are restricted to `%TEMP%\antigravity-cua\`.
+- **Failsafe & Safe Capture Paths:** Moving the physical mouse cursor to `(0, 0)` triggers `FAILSAFE_TRIGGERED` at command start and inside typing, drag, and repeat loops. Custom `save_path` values are restricted to `%TEMP%\antigravity-cua\` on Windows and `$XDG_RUNTIME_DIR/antigravity-cua` (`0700`, owner-verified; fallback `<tempdir>/antigravity-cua-<uid>`) on Linux, with `0600` file permissions on Linux.
 
 ## 🏗️ Architecture & Under the Hood
 
@@ -67,7 +67,7 @@ cd fast-computer-use-mcp
 | **KDE Plasma 6 Wayland** *(Kubuntu, Fedora KDE, SteamOS)* | `spectacle` / Portal | `/dev/uinput` or Portal | KWin D-Bus scripting | `gi.repository.Atspi` | **Live-verified** (Kubuntu 26.04, TR-Q) |
 | **X11** *(XFCE, MATE, Cinnamon, Kali, i3, KDE/GNOME X11)* | `libX11` (`XGetImage`) + `xrandr` | `libXtst` (no popup) | EWMH (`libX11`) | `gi.repository.Atspi` | Unit-tested |
 | **Hyprland / Sway** *(wlroots Wayland)* | `grim` / Portal | `/dev/uinput` or Portal | `hyprctl` / `swaymsg` | `gi.repository.Atspi` | Unit-tested |
-| **GNOME Wayland** *(Ubuntu/Fedora Workstation)* | Portal `Screenshot` / `Mutter` | Portal `RemoteDesktop` or `/dev/uinput` | AT-SPI2 list (focus restricted by GNOME) | `gi.repository.Atspi` | Unit-tested |
+| **GNOME / generic Wayland** *(Ubuntu/Fedora Workstation, labwc, niri, etc.)* | Portal `Screenshot` / `Mutter` | Portal `RemoteDesktop` or `/dev/uinput` | AT-SPI2 list (focus restricted by GNOME; `bounds`/`center` stripped when geometry unknown) | `gi.repository.Atspi` | **Experimental** (unit-tested) |
 
 > **Optional zero-popup Wayland input (`/dev/uinput`):** On fresh Linux distros where your user is not allowed to write to `/dev/uinput`, the backend automatically falls back to `xdg-desktop-portal` (`RemoteDesktop`) with a cached `restore_token`. If you prefer zero-popup kernel input, you can optionally grant your user access via a `uinput` group + udev rule:
 > ```bash

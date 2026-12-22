@@ -441,7 +441,7 @@ const SCREENSHOT_OPTIONS_SCHEMA = {
     },
     draw_cursor: { type: "boolean", default: true, description: "Draw a red/white crosshair marker at the current cursor position." },
     draw_grid: { type: "boolean", default: false, description: "Overlay a coordinate grid labeled with physical screen pixel values." },
-    save_path: { type: "string", description: "Optional file path to save the image. Must stay inside the OS temp 'antigravity-cua' directory." },
+    save_path: { type: "string", description: "Optional file path to save the image. Must stay inside the private 'antigravity-cua' capture directory (%TEMP%\\antigravity-cua on Windows; $XDG_RUNTIME_DIR/antigravity-cua on Linux)." },
   },
   additionalProperties: false,
 };

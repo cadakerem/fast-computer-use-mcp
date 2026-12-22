@@ -640,6 +640,10 @@ class X11DisplayAndInput:
                     raise RuntimeError(f"{ex} (typed {typed_count}/{len(text)} characters before abort)")
             if ch == "\r" and i + 1 < len(text) and text[i + 1] == "\n":
                 continue
+            if ord(ch) < 0x20 or ord(ch) == 0x7F:
+                if ch not in ("\n", "\t"):
+                    typed_count += 1
+                    continue
             # Prefer layout-aware XkbKeyMapper (X11 keycode = evdev + 8) so Shift & AltGr work.
             mapped = self._keymap.char_to_evdev(ch)
             if mapped is not None:
@@ -655,28 +659,16 @@ class X11DisplayAndInput:
                 finally:
                     for mkc in reversed(mod_x_kcs):
                         self._x_key_event(mkc, False)
+            elif self._clipboard.available:
+                prev = self._clipboard.get_text()
+                if self._clipboard.set_text(ch):
+                    time.sleep(0.02)
+                    self.press_key(["ctrl", "v"])
+                    time.sleep(0.05)
+                    if prev is not None:
+                        self._clipboard.set_text(prev)
             else:
-                ks = char_to_keysym(ch)
-                kc = self._keysym_to_keycode(ks)
-                if kc:
-                    need_shift = ch.isupper()
-                    sh_kc = self._keysym_to_keycode(0xFFE1) if need_shift else 0
-                    try:
-                        if sh_kc:
-                            self._x_key_event(sh_kc, True)
-                        self._x_key_event(kc, True)
-                        self._x_key_event(kc, False)
-                    finally:
-                        if sh_kc:
-                            self._x_key_event(sh_kc, False)
-                elif self._clipboard.available:
-                    prev = self._clipboard.get_text()
-                    if self._clipboard.set_text(ch):
-                        time.sleep(0.02)
-                        self.press_key(["ctrl", "v"])
-                        time.sleep(0.05)
-                        if prev is not None:
-                            self._clipboard.set_text(prev)
+                log_err(f"Skipping unmapped character U+{ord(ch):04X} (no clipboard helper available)")
             if delay_s > 0:
                 time.sleep(delay_s)
             typed_count += 1
@@ -703,15 +695,35 @@ class X11DisplayAndInput:
                 released_buttons.append(rev_btn.get(btn, str(btn)))
             except Exception:
                 self._held_buttons.discard(btn)
-        # Also release any OS-level stuck modifier keys via XQueryKeymap.
+        # Query OS-level pressed keys across all 256 keycodes (handles post-timeout restart).
         keymap = ctypes.create_string_buffer(32)
         self._x11.XQueryKeymap(self._dpy, keymap)
         raw = keymap.raw
-        for ks in (0xFFE1, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB, 0xFFEC):
-            kc = self._keysym_to_keycode(ks)
-            if 0 < kc < 256 and (raw[kc >> 3] & (1 << (kc & 7))):
+        for kc in range(8, 256):
+            if raw[kc >> 3] & (1 << (kc & 7)):
                 self._xtst.XTestFakeKeyEvent(self._dpy, kc, 0, 0)
                 if kc not in released_keys:
                     released_keys.append(kc)
+        # Query OS-level pressed mouse buttons via XQueryPointer mask.
+        root_ret = ctypes.c_ulong()
+        child_ret = ctypes.c_ulong()
+        rx = ctypes.c_int()
+        ry = ctypes.c_int()
+        wx = ctypes.c_int()
+        wy = ctypes.c_int()
+        mask = ctypes.c_uint()
+        if self._x11.XQueryPointer(
+            self._dpy, self._root,
+            ctypes.byref(root_ret), ctypes.byref(child_ret),
+            ctypes.byref(rx), ctypes.byref(ry),
+            ctypes.byref(wx), ctypes.byref(wy),
+            ctypes.byref(mask),
+        ):
+            mval = int(mask.value)
+            for bit, btn, name in ((1 << 8, 1, "left"), (1 << 9, 2, "middle"), (1 << 10, 3, "right")):
+                if mval & bit:
+                    self._xtst.XTestFakeButtonEvent(self._dpy, btn, 0, 0)
+                    if name not in released_buttons:
+                        released_buttons.append(name)
         self._x11.XFlush(self._dpy)
         return {"released": True, "releasedKeys": released_keys, "releasedButtons": released_buttons}

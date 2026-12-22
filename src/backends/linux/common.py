@@ -82,15 +82,9 @@ def write_private_file(path: str, data: bytes) -> None:
     """Write bytes to path with 0600 permissions, refusing symlinks."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-    except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
+    # os.fdopen takes ownership of fd immediately and closes it on both success and error.
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -470,11 +464,11 @@ class ClipboardManager:
                 proc.stdin.write(text.encode("utf-8"))
                 proc.stdin.close()
                 try:
-                    proc.wait(timeout=0.5)
+                    rc = proc.wait(timeout=0.5)
+                    return rc == 0
                 except subprocess.TimeoutExpired:
                     # Clipboard daemons often stay alive serving requests until overwritten.
-                    pass
-                return True
+                    return True
             except Exception:
                 return False
         return False

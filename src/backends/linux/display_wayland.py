@@ -384,7 +384,7 @@ class GenericWaylandDisplay:
                 return parsed
         except Exception:
             pass
-        if self.can_screenshot and cache_ms == 0:
+        if self.can_screenshot:
             try:
                 img = self.capture_desktop_image()
                 w, h = img.size
@@ -395,6 +395,7 @@ class GenericWaylandDisplay:
                 return parsed
             except Exception as ex:
                 log_err(f"GenericWayland monitor fallback failed: {ex}")
+        log_err("GenericWayland falling back to default 1920x1080 virtual screen; coordinates may be inaccurate.")
         p = {"x": 0, "y": 0, "width": 1920, "height": 1080}
         return [{"index": 0, "name": "default", "primary": True, **p}], dict(p), dict(p)
 

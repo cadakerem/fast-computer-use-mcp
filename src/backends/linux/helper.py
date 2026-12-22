@@ -336,6 +336,10 @@ class LinuxCuaDaemon:
                 control_type=str(req.get("controlType", "")),
                 only_interactive=bool(req.get("onlyInteractive", True)),
             )
+            if not getattr(self.display, "has_window_geometry", False):
+                for el in elements:
+                    el.pop("bounds", None)
+                    el.pop("center", None)
             out_tree: Dict[str, Any] = {
                 "windowId": target["windowId"] if target else "",
                 "windowTitle": target["title"] if target else matched_title,
@@ -385,9 +389,12 @@ class LinuxCuaDaemon:
             if "center" not in target_info:
                 raise RuntimeError("Target UI element does not have clickable screen bounds.")
             if not getattr(self.display, "has_window_geometry", False):
-                raise RuntimeError(
-                    "Coordinate-based ui_click refused because compositor window geometry is unavailable on this Wayland session (use use_invoke: true)."
+                msg = (
+                    "Element invoke failed or is unsupported, and coordinate-based ui_click is refused because compositor window geometry is unavailable on this Wayland session."
+                    if use_invoke
+                    else "Coordinate-based ui_click refused because compositor window geometry is unavailable on this Wayland session (use use_invoke: true)."
                 )
+                raise RuntimeError(msg)
             if target and not target.get("focused"):
                 self.display.focus_window({"windowId": target["windowId"]})
             cx, cy = int(target_info["center"]["x"]), int(target_info["center"]["y"])
@@ -431,6 +438,10 @@ class LinuxCuaDaemon:
                 only_interactive=True,
             )
             elapsed_ms = round((time.monotonic() - t0) * 1000)
+            if not getattr(self.display, "has_window_geometry", False):
+                for el in elements:
+                    el.pop("bounds", None)
+                    el.pop("center", None)
             snap_out: Dict[str, Any] = {
                 "foreground": fg_win,
                 "targetWindowId": target["windowId"] if target else "",
@@ -551,7 +562,7 @@ def main(argv: List[str]) -> int:
     daemon = LinuxCuaDaemon()
 
     def _shutdown(_signum: int, _frame: Any) -> None:
-        daemon.close()
+        # Avoid acquiring locks inside signal handler; finally block performs daemon.close().
         raise SystemExit(0)
 
     signal.signal(signal.SIGINT, _shutdown)

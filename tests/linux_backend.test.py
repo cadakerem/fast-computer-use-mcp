@@ -14,7 +14,10 @@ SRC_DIR = os.path.join(REPO_ROOT, "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+from unittest import mock
+
 from backends.linux.common import (
+    ClipboardManager,
     contains_ignore_case,
     create_exclusive_private_file,
     get_safe_capture_dir,
@@ -25,14 +28,15 @@ from backends.linux.common import (
     resolve_safe_save_path,
     scale_to_uinput_abs,
 )
-from backends.linux.helper import _process_line
 from backends.linux.display_kde import parse_kscreen_doctor_json
 from backends.linux.display_wayland import (
+    GenericWaylandDisplay,
     parse_hyprctl_monitors,
     parse_mutter_display_state,
     parse_sway_outputs,
 )
 from backends.linux.display_x11 import parse_xrandr_output
+from backends.linux.helper import LinuxCuaDaemon, _process_line
 from backends.linux.keymap import KEY_KPPLUS, XkbKeyMapper
 
 
@@ -165,6 +169,62 @@ class CommonTests(unittest.TestCase):
             predict_portal_request_path(":1.42", "abc123"),
             "/org/freedesktop/portal/desktop/request/1_42/abc123",
         )
+
+    def test_clipboard_set_text_returns_false_on_nonzero_exit(self):
+        cm = ClipboardManager.__new__(ClipboardManager)
+        cm._backend = "xclip"
+        fake_proc = mock.MagicMock()
+        fake_proc.stdin = mock.MagicMock()
+        fake_proc.wait.return_value = 1
+        with mock.patch("backends.linux.common.subprocess.Popen", return_value=fake_proc):
+            self.assertFalse(cm.set_text("secret"))
+        fake_proc.wait.return_value = 0
+        with mock.patch("backends.linux.common.subprocess.Popen", return_value=fake_proc):
+            self.assertTrue(cm.set_text("ok"))
+
+    def test_generic_wayland_uses_screenshot_size_when_mutter_unavailable(self):
+        from PIL import Image
+
+        disp = GenericWaylandDisplay()
+        disp.can_screenshot = True
+        disp._screen_cache = (0.0, ([], {"x": 0, "y": 0, "width": 1920, "height": 1080}, {"x": 0, "y": 0, "width": 1920, "height": 1080}))
+        with mock.patch.object(disp, "capture_desktop_image", return_value=Image.new("RGB", (2560, 1440))):
+            vs = disp.get_virtual_screen()
+            self.assertEqual(vs, {"x": 0, "y": 0, "width": 2560, "height": 1440})
+
+    def test_refresh_layout_preserves_existing_on_detection_failure(self):
+        km = XkbKeyMapper(layout="tr", variant="")
+        km._explicit_layout = False
+        km._last_refresh = 0.0
+        with mock.patch("backends.linux.keymap.detect_active_xkb_layout", return_value=None):
+            km.maybe_refresh_layout(ttl_s=0.0)
+        self.assertEqual(km.layout, "tr")
+        self.assertIsNotNone(km.char_to_evdev("ı"))
+
+    def test_ui_tree_strips_bounds_when_window_geometry_unavailable(self):
+        d = LinuxCuaDaemon.__new__(LinuxCuaDaemon)
+        fake_display = mock.MagicMock()
+        fake_display.has_window_geometry = False
+        fake_display.list_windows.return_value = [
+            {"windowId": "atspi:1:0", "title": "App", "process": "app", "focused": True, "minimized": False}
+        ]
+        d.display = fake_display
+        fake_a11y = mock.MagicMock()
+        fake_a11y.is_enabled = True
+        fake_a11y.walk_tree.return_value = (
+            [{"name": "Save", "controlType": "Button", "bounds": {"x": 10, "y": 10, "width": 50, "height": 20}, "center": {"x": 35, "y": 20}}],
+            [object()],
+            False,
+            "App",
+            5,
+        )
+        d.a11y = fake_a11y
+        res = d.dispatch("ui_tree", {})
+        self.assertNotIn("bounds", res["elements"][0])
+        self.assertNotIn("center", res["elements"][0])
+        snap = d.dispatch("snapshot_text", {})
+        self.assertNotIn("bounds", snap["elements"][0])
+        self.assertNotIn("center", snap["elements"][0])
 
 
 class KeymapTests(unittest.TestCase):
