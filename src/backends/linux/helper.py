@@ -364,7 +364,7 @@ class LinuxCuaDaemon:
                 if not target.get("focused") or target.get("minimized"):
                     target = self.display.focus_window({"windowId": target["windowId"]})
 
-            elements, nodes, _trunc, _mtitle, _elapsed = self.a11y.walk_tree(
+            elements, nodes, trunc, _mtitle, _elapsed = self.a11y.walk_tree(
                 target,
                 max_depth=int(req.get("maxDepth", 6)),
                 max_nodes=int(req.get("maxNodes", 200)),
@@ -374,6 +374,8 @@ class LinuxCuaDaemon:
                 only_interactive=True,
             )
             index = max(0, int(req.get("index", 0)))
+            if not elements and trunc:
+                raise TimeoutError(f"AT-SPI2 timeout while searching UI element for query='{query}', controlType='{control_type}'.")
             if not elements or index >= len(elements):
                 raise RuntimeError(f"No matching UI element found for query='{query}', controlType='{control_type}', index={index}.")
 

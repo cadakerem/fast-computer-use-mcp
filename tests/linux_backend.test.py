@@ -336,9 +336,15 @@ class KeymapTests(unittest.TestCase):
         fake_atspi = mock.MagicMock()
         fake_atspi.get_desktop.return_value = fake_desktop
         adapter._Atspi = fake_atspi
-        node, _title = adapter._find_target_accessible(None, deadline=time.monotonic() - 1.0)
+        node, _title, timed_out = adapter._find_target_accessible(None, deadline=time.monotonic() - 1.0)
         self.assertIsNone(node)
+        self.assertTrue(timed_out)
         fake_desktop.get_child_at_index.assert_not_called()
+
+        with mock.patch.object(adapter, "_find_target_accessible", return_value=(None, "", True)):
+            with self.assertRaises(TimeoutError) as ctx:
+                adapter.walk_tree({"title": "SlowApp"}, timeout_ms=100)
+            self.assertIn("timeout", str(ctx.exception).lower())
 
     def test_process_line_formats_keyerror_readably(self):
         class _BoomDaemon:

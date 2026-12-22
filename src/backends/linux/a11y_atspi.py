@@ -165,10 +165,13 @@ class AtspiAdapter:
             log_err(f"AT-SPI list_windows_fallback error: {ex}")
         return out
 
-    def _find_target_accessible(self, target_window: Optional[Dict[str, Any]], deadline: Optional[float] = None) -> Tuple[Optional[Any], str]:
-        """Locate the AT-SPI root accessible matching target_window (or active frame)."""
+    def _find_target_accessible(self, target_window: Optional[Dict[str, Any]], deadline: Optional[float] = None) -> Tuple[Optional[Any], str, bool]:
+        """Locate the AT-SPI root accessible matching target_window (or active frame).
+
+        Returns (accessible_node, matched_title, timed_out).
+        """
         if not self.available or self._Atspi is None:
-            return None, ""
+            return None, "", False
         Atspi = self._Atspi
         desktop = Atspi.get_desktop(0)
         want_pid = int(target_window.get("pid", 0)) if target_window else 0
@@ -178,10 +181,12 @@ class AtspiAdapter:
         best_node = None
         best_score = -1
         best_title = ""
+        timed_out = False
 
         n_apps = desktop.get_child_count()
         for i in range(n_apps):
             if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
                 break
             app = desktop.get_child_at_index(i)
             if app is None:
@@ -195,6 +200,7 @@ class AtspiAdapter:
             n_wins = app.get_child_count()
             for j in range(n_wins):
                 if deadline is not None and time.monotonic() >= deadline:
+                    timed_out = True
                     break
                 win = app.get_child_at_index(j)
                 if win is None:
@@ -227,8 +233,10 @@ class AtspiAdapter:
                     best_score = score
                     best_node = win
                     best_title = w_title or app_name
+            if timed_out:
+                break
 
-        return best_node, best_title
+        return best_node, best_title, timed_out
 
     def _compute_wayland_offset(self, root: Any, target_window: Optional[Dict[str, Any]]) -> Tuple[int, int]:
         """Apply compositor client origin when AT-SPI reports root extents at (0, 0) on Wayland."""
@@ -265,8 +273,11 @@ class AtspiAdapter:
         timeout_s = clamp(int(timeout_ms), 100, 5000) / 1000.0
         deadline = t0 + timeout_s
 
-        root, matched_title = self._find_target_accessible(target_window, deadline=deadline)
+        root, matched_title, find_timed_out = self._find_target_accessible(target_window, deadline=deadline)
         if root is None:
+            if find_timed_out:
+                label = (target_window.get("title") or target_window.get("process") or "target window") if target_window else "active window"
+                raise TimeoutError(f"AT-SPI2 timeout after {round((time.monotonic() - t0) * 1000)}ms while locating target window ({label}).")
             self.is_enabled = self._read_a11y_enabled()
             return [], [], False, matched_title or (target_window.get("title", "") if target_window else ""), round((time.monotonic() - t0) * 1000)
 
@@ -278,7 +289,7 @@ class AtspiAdapter:
 
         elements: List[Dict[str, Any]] = []
         matched_nodes: List[Any] = []
-        truncated = False
+        truncated = find_timed_out
 
         queue = collections.deque([(root, 0)])
         while queue:

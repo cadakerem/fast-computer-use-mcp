@@ -17,7 +17,8 @@ HELPER_PY = os.path.join(REPO_ROOT, "src", "backends", "linux", "helper.py")
 
 
 class McpClient:
-    def __init__(self) -> None:
+    def __init__(self, extra_env: dict[str, str] | None = None) -> None:
+        env = {**os.environ, **(extra_env or {})} if extra_env else None
         self.proc = subprocess.Popen(
             ["node", SERVER_MJS],
             stdin=subprocess.PIPE,
@@ -25,6 +26,7 @@ class McpClient:
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            env=env,
         )
         self._id = 1
 
@@ -59,10 +61,15 @@ class McpClient:
 def main() -> int:
     wm = subprocess.Popen(["openbox"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     term = None
+    tr_term = None
     client = None
+    tr_client = None
     marker_fd, marker_path = tempfile.mkstemp(prefix="cua-x11-typed-", suffix=".txt")
     os.close(marker_fd)
     os.unlink(marker_path)
+    marker_tr_fd, marker_tr_path = tempfile.mkstemp(prefix="cua-x11-typed-tr-", suffix=".txt")
+    os.close(marker_tr_fd)
+    os.unlink(marker_tr_path)
 
     try:
         time.sleep(0.8)
@@ -133,6 +140,51 @@ def main() -> int:
             content = f.read()
         assert content == "OK_@!:", f"Expected 'OK_@!:', got {content!r}"
 
+        client.close()
+        client = None
+        term.terminate()
+        term.wait(timeout=3)
+        term = None
+
+        # Switch X11 keyboard layout to Turkish Q and verify UTF-8 Turkish typing via xterm -u8.
+        subprocess.run(["setxkbmap", "tr"], check=True)
+        qres = subprocess.run(["setxkbmap", "-query"], capture_output=True, text=True, check=False)
+        print("SETXKBMAP QUERY:", qres.stdout.strip(), flush=True)
+
+        tr_env = {**os.environ, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+        tr_term = subprocess.Popen(
+            [
+                "xterm", "-u8",
+                "-geometry", "80x24+100+80",
+                "-xrm", "XTerm*allowTitleOps: false",
+                "-title", "cua-smoke-xterm-tr",
+                "-e", "sh", "-c", 'IFS= read -r line && printf "%s" "$line" > "$1"', "_", marker_tr_path,
+            ],
+            env=tr_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(1.0)
+
+        tr_client = McpClient(extra_env={"CUA_XKB_LAYOUT": "tr", "CUA_XKB_VARIANT": ""})
+        tr_client.send("initialize", {"protocolVersion": "2024-11-05"})
+        focused_tr = json.loads(tr_client.call_tool("cua_focus_window", {"title": "cua-smoke-xterm-tr"})["content"][0]["text"])
+        assert focused_tr["focused"] is True, focused_tr
+
+        tr_client.call_tool("cua_mouse_click", {"x": 220, "y": 180, "button": "left"})
+        time.sleep(0.15)
+        expected_tr = "ışğüöç İ"
+        tr_client.call_tool("cua_type_text", {"text": expected_tr, "press_enter": True, "interval_ms": 10})
+
+        for _ in range(30):
+            if os.path.exists(marker_tr_path):
+                break
+            time.sleep(0.1)
+        assert os.path.exists(marker_tr_path), "Turkish xterm -u8 did not write typed line"
+        with open(marker_tr_path, "r", encoding="utf-8") as f:
+            content_tr = f.read()
+        assert content_tr == expected_tr, f"Expected {expected_tr!r}, got {content_tr!r}"
+
         print("X11 LIVE SMOKE PASSED:", json.dumps({
             "displayServer": scr["displayServer"],
             "windows": len(wins),
@@ -140,16 +192,24 @@ def main() -> int:
             "cursor": scr2["cursor"],
             "releasedButtons": rel_msg["result"]["releasedButtons"],
             "typed": content,
-        }))
+            "typedTr": content_tr,
+        }, ensure_ascii=False))
         return 0
     finally:
+        if tr_client:
+            tr_client.close()
         if client:
             client.close()
+        if tr_term:
+            tr_term.terminate()
+            tr_term.wait(timeout=3)
         if term:
             term.terminate()
             term.wait(timeout=3)
         wm.terminate()
         wm.wait(timeout=3)
+        if os.path.exists(marker_tr_path):
+            os.unlink(marker_tr_path)
         if os.path.exists(marker_path):
             os.unlink(marker_path)
 

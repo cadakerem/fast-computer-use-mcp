@@ -65,9 +65,9 @@ cd fast-computer-use-mcp
 | Environment | Screen / Capture | Mouse & Keyboard | Window List / Focus | AT-SPI2 UI Tree | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **KDE Plasma 6 Wayland** *(Kubuntu, Fedora KDE, SteamOS)* | `spectacle` / Portal | `/dev/uinput` or Portal | KWin D-Bus scripting | `gi.repository.Atspi` | **Live-verified** (Kubuntu 26.04, TR-Q) |
-| **X11** *(XFCE, MATE, Cinnamon, Kali, i3, KDE/GNOME X11)* | `libX11` (`XGetImage`) + `xrandr` | `libXtst` (no popup) | EWMH (`libX11`) | `gi.repository.Atspi` | **Live-verified** (CI Xvfb+Openbox) |
-| **Hyprland / Sway** *(wlroots Wayland)* | `grim` / Portal | `/dev/uinput` or Portal | `hyprctl` / `swaymsg` | `gi.repository.Atspi` | Unit-tested |
-| **GNOME / generic Wayland** *(Ubuntu/Fedora Workstation, labwc, niri, etc.)* | Portal `Screenshot` / `Mutter` | Portal `RemoteDesktop` or `/dev/uinput` | AT-SPI2 list (focus restricted by GNOME; `bounds`/`center` stripped when geometry unknown) | `gi.repository.Atspi` | **Experimental** (unit-tested) |
+| **X11** *(XFCE, MATE, Cinnamon, Kali, i3, KDE/GNOME X11)* | `libX11` (`XGetImage`) + `xrandr` | `libXtst` (no popup) | EWMH (`libX11`) | `gi.repository.Atspi` | **Live-verified** (CI Xvfb+Openbox, US & TR-Q) |
+| **Hyprland / Sway** *(wlroots Wayland)* | `grim` / Portal | `/dev/uinput` or Portal | `hyprctl` / `swaymsg` | `gi.repository.Atspi` | Unit-tested (not live-verified) |
+| **GNOME / generic Wayland** *(Ubuntu/Fedora Workstation, labwc, niri, etc.)* | Portal `Screenshot` / `Mutter` | Portal `RemoteDesktop` or `/dev/uinput` | AT-SPI2 list (focus restricted by GNOME; `bounds`/`center` stripped when geometry unknown) | `gi.repository.Atspi` | **Experimental** (unit-tested, not live-verified) |
 
 > **Optional zero-popup Wayland input (`/dev/uinput`):** On fresh Linux distros where your user is not allowed to write to `/dev/uinput`, the backend automatically falls back to `xdg-desktop-portal` (`RemoteDesktop`) with a cached `restore_token`. If you prefer zero-popup kernel input, you can optionally grant your user access via a `uinput` group + udev rule:
 > ```bash
@@ -128,9 +128,12 @@ Runs zero-dependency regression and contract tests using `tests/mock-helper.mjs`
 | **Control & Batching** | `cua_wait` | Wait for a specified duration in milliseconds |
 | | `cua_batch` | Execute up to 25 actions sequentially in a single MCP call |
 
-### ⚠️ Safety & Failsafe
-- Because this server grants an AI agent mouse, keyboard, and window control, use it only with trusted local clients and models.
-- Move the physical mouse cursor to `(0, 0)` (top-left corner of the primary monitor) at any time to trigger `FAILSAFE_TRIGGERED` and block further input actions.
+### ⚠️ Safety, Failsafe & Known Limitations
+- **Trusted clients only:** Because this server grants an AI agent mouse, keyboard, and window control, use it only with trusted local clients and models.
+- **`cua_launch_app` has no allowlist:** It allows the connected agent to launch arbitrary local executables/commands with arguments. Restrict or avoid exposing this server to untrusted prompts/clients.
+- **Failsafe:** Move the physical mouse cursor to `(0, 0)` (top-left corner of the primary monitor) at any time to trigger `FAILSAFE_TRIGGERED` and block further input actions.
+- **Unverified Linux environments:** **Hyprland** and **Sway** are unit-tested only (not live-verified on real hardware). **GNOME**, generic Wayland, and `xdg-desktop-portal` (`Screenshot` / `RemoteDesktop`) remain **experimental** (not live-verified on real hardware).
+- **Clipboard / `mode: "paste"`:** Avoid `mode: "paste"` for passwords or secrets (clipboard history managers such as Klipper may retain pasted text). Non-text clipboard items (e.g. images) cannot be restored after paste.
 
 ## 🗺️ Roadmap
 - [x] Windows 10/11 native C# helper + UI Automation + Unicode typing + action batching
