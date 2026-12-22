@@ -67,7 +67,7 @@ def main() -> int:
     try:
         time.sleep(0.8)
         term = subprocess.Popen(
-            ["xterm", "-geometry", "80x24+100+80", "-title", "cua-smoke-xterm"],
+            ["xterm", "-geometry", "80x24+100+80", "-xrm", "XTerm*allowTitleOps: false", "-title", "cua-smoke-xterm"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -84,6 +84,7 @@ def main() -> int:
         assert scr["primary"]["width"] == 1280 and scr["primary"]["height"] == 800, scr
 
         wins = json.loads(client.call_tool("cua_list_windows")["content"][0]["text"])["windows"]
+        print("DISCOVERED X11 WINDOWS:", json.dumps(wins), flush=True)
         assert len(wins) >= 1, "Expected at least one X11 window"
         assert all(w["windowId"].startswith("x11:0x") and "hwnd" not in w for w in wins), wins
 
