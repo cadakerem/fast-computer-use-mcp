@@ -65,7 +65,7 @@ cd fast-computer-use-mcp
 | Environment | Screen / Capture | Mouse & Keyboard | Window List / Focus | AT-SPI2 UI Tree | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **KDE Plasma 6 Wayland** *(Kubuntu, Fedora KDE, SteamOS)* | `spectacle` / Portal | `/dev/uinput` or Portal | KWin D-Bus scripting | `gi.repository.Atspi` | **Live-verified** (Kubuntu 26.04, TR-Q) |
-| **X11** *(XFCE, MATE, Cinnamon, Kali, i3, KDE/GNOME X11)* | `libX11` (`XGetImage`) + `xrandr` | `libXtst` (no popup) | EWMH (`libX11`) | `gi.repository.Atspi` | Unit-tested |
+| **X11** *(XFCE, MATE, Cinnamon, Kali, i3, KDE/GNOME X11)* | `libX11` (`XGetImage`) + `xrandr` | `libXtst` (no popup) | EWMH (`libX11`) | `gi.repository.Atspi` | **Live-verified** (CI Xvfb+Openbox) |
 | **Hyprland / Sway** *(wlroots Wayland)* | `grim` / Portal | `/dev/uinput` or Portal | `hyprctl` / `swaymsg` | `gi.repository.Atspi` | Unit-tested |
 | **GNOME / generic Wayland** *(Ubuntu/Fedora Workstation, labwc, niri, etc.)* | Portal `Screenshot` / `Mutter` | Portal `RemoteDesktop` or `/dev/uinput` | AT-SPI2 list (focus restricted by GNOME; `bounds`/`center` stripped when geometry unknown) | `gi.repository.Atspi` | **Experimental** (unit-tested) |
 
