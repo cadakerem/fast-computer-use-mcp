@@ -195,6 +195,7 @@ class LinuxCuaDaemon:
             return self.display.focus_window(req)
 
         if cmd == "screenshot":
+            t_total0 = time.monotonic()
             monitors, primary, vs = self.display.get_monitors()
             window_title = str(req.get("windowTitle") or "").strip()
             if window_title:
@@ -224,7 +225,9 @@ class LinuxCuaDaemon:
             else:
                 capture_rect = dict(primary)
 
+            t_cap0 = time.monotonic()
             img = self.display.capture_desktop_image()
+            capture_ms = (time.monotonic() - t_cap0) * 1000.0
             cur = self._get_cursor()
             return process_screenshot_image(
                 img,
@@ -237,6 +240,8 @@ class LinuxCuaDaemon:
                 draw_cursor=bool(req.get("drawCursor", True)),
                 draw_grid=bool(req.get("drawGrid", False)),
                 save_path=req.get("savePath"),
+                capture_ms=capture_ms,
+                total_start=t_total0,
             )
 
         if cmd == "mouse_move":

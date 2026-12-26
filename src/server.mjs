@@ -872,6 +872,9 @@ async function captureScreenshot(opts = {}) {
     cursor: res.cursor,
     savedPath: res.savedPath,
   };
+  if (res.timings && typeof res.timings === "object") {
+    meta.timings = res.timings;
+  }
 
   return {
     imageBlock: {

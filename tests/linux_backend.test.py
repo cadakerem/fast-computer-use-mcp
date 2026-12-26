@@ -126,6 +126,11 @@ class CommonTests(unittest.TestCase):
         self.assertEqual(res["imageHeight"], 80)
         self.assertEqual(res["mimeType"], "image/png")
         self.assertGreater(res["bytes"], 100)
+        self.assertIn("timings", res)
+        for key in ("captureMs", "resizeMs", "encodeMs", "totalMs"):
+            self.assertIn(key, res["timings"])
+            self.assertIsInstance(res["timings"][key], (int, float))
+            self.assertGreaterEqual(res["timings"][key], 0)
         # Saved screenshot must be private (0600)
         mode = os.stat(res["savedPath"]).st_mode & 0o777
         self.assertEqual(mode, 0o600)

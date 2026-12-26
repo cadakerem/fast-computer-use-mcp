@@ -110,6 +110,7 @@ rl.on("line", (line) => {
           cursor: { x: 0, y: 0 },
           savedPath: "/tmp/antigravity-cua/latest.jpg",
           base64: "AAAA",
+          timings: { captureMs: 12.5, resizeMs: 3.1, encodeMs: 4.2, totalMs: 20.0 },
         });
       default:
         return reply(id, false, `Unknown mock command: ${cmd}`);

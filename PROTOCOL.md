@@ -63,7 +63,7 @@ This separation allows Windows (`src/WinCuaHelper.cs`), Linux (future X11/Waylan
 | `screen_info` | Returns `protocolVersion`, `platform`, `displayServer`, `accessibilityEngine`, `primary`, `virtualScreen`, `monitors[]`, `cursor` |
 | `list_windows` | Returns array of `{ windowId, title, process, pid, x, y, width, height, minimized, focused }` (plus optional `hwnd` on Windows) |
 | `focus_window` | Restores and focuses matching window (`windowId` / `hwnd` / `title` / `process`). MUST throw if focus fails. |
-| `screenshot` | Captures primary/monitor/region/window as JPEG or PNG; returns base64 + `captureRect`, `imageWidth`, `imageHeight`, `scaleX`, `scaleY`, `mimeType`, `bytes`, `cursor`, `savedPath` |
+| `screenshot` | Captures primary/monitor/region/window as JPEG or PNG; returns base64 + `captureRect`, `imageWidth`, `imageHeight`, `scaleX`, `scaleY`, `mimeType`, `bytes`, `cursor`, `savedPath`, plus optional `timings` (`{ captureMs, resizeMs, encodeMs, totalMs }`) |
 | `mouse_move` | Moves cursor to `{ x, y }` |
 | `mouse_click` | Clicks `{ button, clicks, x?, y?, modifiers? }` |
 | `mouse_down` | Presses and holds `{ button, x?, y? }` |

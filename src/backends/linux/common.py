@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -294,9 +295,14 @@ def process_screenshot_image(
     draw_cursor: bool = True,
     draw_grid: bool = False,
     save_path: Optional[str] = None,
+    capture_ms: float = 0.0,
+    total_start: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Crop, annotate, resize, encode, save, and format a Protocol v1 screenshot response."""
     from PIL import Image
+
+    t_total0 = total_start if total_start is not None else time.monotonic()
+    resize_s = 0.0
 
     use_png = str(fmt or "jpeg").strip().lower() == "png"
     q = clamp(int(quality), 10, 100)
@@ -337,6 +343,7 @@ def process_screenshot_image(
     bottom = top + ch
 
     if left != 0 or top != 0 or right != img_w or bottom != img_h:
+        t_rs0 = time.monotonic()
         # Handle scale mismatches (e.g. fractional HiDPI screenshot buffer).
         sx_buf = img_w / vw
         sy_buf = img_h / vh
@@ -348,6 +355,7 @@ def process_screenshot_image(
         if cropped.size != (cw, ch):
             cropped = cropped.resize((cw, ch), resample_lanczos)
         img = cropped
+        resize_s += time.monotonic() - t_rs0
 
     if draw_grid:
         _draw_grid(img, capture_rect)
@@ -359,10 +367,13 @@ def process_screenshot_image(
 
     target_w, target_h = cw, ch
     if max_width > 0 and cw > max_width:
+        t_rs1 = time.monotonic()
         target_w = int(max_width)
         target_h = max(1, round(ch * max_width / cw))
         img = img.resize((target_w, target_h), resample_lanczos)
+        resize_s += time.monotonic() - t_rs1
 
+    t_enc0 = time.monotonic()
     buf = io.BytesIO()
     if use_png:
         img.save(buf, format="PNG")
@@ -370,9 +381,12 @@ def process_screenshot_image(
     else:
         img.save(buf, format="JPEG", quality=q)
         mime_type = "image/jpeg"
+    encode_ms = round((time.monotonic() - t_enc0) * 1000.0, 1)
 
     img_bytes = buf.getvalue()
     write_private_file(resolved_path, img_bytes)
+    b64 = base64.b64encode(img_bytes).decode("ascii")
+    total_ms = round((time.monotonic() - t_total0) * 1000.0, 1)
 
     return {
         "captureRect": {"x": cx, "y": cy, "width": cw, "height": ch},
@@ -384,7 +398,13 @@ def process_screenshot_image(
         "savedPath": resolved_path,
         "mimeType": mime_type,
         "bytes": len(img_bytes),
-        "base64": base64.b64encode(img_bytes).decode("ascii"),
+        "base64": b64,
+        "timings": {
+            "captureMs": round(float(capture_ms), 1),
+            "resizeMs": round(resize_s * 1000.0, 1),
+            "encodeMs": encode_ms,
+            "totalMs": total_ms,
+        },
     }
 
 

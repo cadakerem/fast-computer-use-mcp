@@ -688,6 +688,7 @@ namespace WinCuaHelper
 
         private static object CmdScreenshot(Dictionary<string, object> req)
         {
+            var swTotal = Stopwatch.StartNew();
             Rectangle captureRect;
             string windowTitle = GetString(req, "windowTitle", "");
 
@@ -771,6 +772,7 @@ namespace WinCuaHelper
             Bitmap outBmp = null;
             try
             {
+                var swCapture = Stopwatch.StartNew();
                 rawBmp = new Bitmap(captureRect.Width, captureRect.Height, PixelFormat.Format32bppArgb);
                 using (Graphics g = Graphics.FromImage(rawBmp))
                 {
@@ -786,11 +788,14 @@ namespace WinCuaHelper
                         DrawCursorMarker(g, cur.X - captureRect.X, cur.Y - captureRect.Y);
                     }
                 }
+                swCapture.Stop();
 
                 int targetW = captureRect.Width;
                 int targetH = captureRect.Height;
+                double resizeMs = 0.0;
                 if (maxWidth > 0 && captureRect.Width > maxWidth)
                 {
+                    var swResize = Stopwatch.StartNew();
                     targetW = maxWidth;
                     targetH = Math.Max(1, (int)Math.Round((double)captureRect.Height * maxWidth / captureRect.Width));
                     outBmp = new Bitmap(targetW, targetH, PixelFormat.Format32bppArgb);
@@ -802,6 +807,8 @@ namespace WinCuaHelper
                         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                         g.DrawImage(rawBmp, new Rectangle(0, 0, targetW, targetH));
                     }
+                    swResize.Stop();
+                    resizeMs = Math.Round(swResize.Elapsed.TotalMilliseconds, 1);
                 }
                 else
                 {
@@ -809,6 +816,7 @@ namespace WinCuaHelper
                     rawBmp = null;
                 }
 
+                var swEncode = Stopwatch.StartNew();
                 byte[] imgBytes;
                 string mimeType;
                 if (usePng)
@@ -825,6 +833,7 @@ namespace WinCuaHelper
                     imgBytes = EncodeJpeg(outBmp, quality);
                     mimeType = "image/jpeg";
                 }
+                swEncode.Stop();
 
                 File.WriteAllBytes(savePath, imgBytes);
 
@@ -839,6 +848,13 @@ namespace WinCuaHelper
                 result["mimeType"] = mimeType;
                 result["bytes"] = imgBytes.Length;
                 result["base64"] = Convert.ToBase64String(imgBytes);
+                swTotal.Stop();
+                var timings = new Dictionary<string, object>();
+                timings["captureMs"] = Math.Round(swCapture.Elapsed.TotalMilliseconds, 1);
+                timings["resizeMs"] = resizeMs;
+                timings["encodeMs"] = Math.Round(swEncode.Elapsed.TotalMilliseconds, 1);
+                timings["totalMs"] = Math.Round(swTotal.Elapsed.TotalMilliseconds, 1);
+                result["timings"] = timings;
                 return result;
             }
             finally

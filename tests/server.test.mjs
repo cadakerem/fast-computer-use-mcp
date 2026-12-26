@@ -287,3 +287,24 @@ test("MCP server preserves action and batch results when screenshot_after fails,
     server.close();
   }
 });
+
+test("MCP server forwards optional screenshot timings metadata", async () => {
+  const server = spawnMcpServer();
+  try {
+    await server.send("initialize", { protocolVersion: "2024-11-05" });
+    const shot = await server.send("tools/call", {
+      name: "cua_screenshot",
+      arguments: { format: "jpeg" },
+    });
+    assert.equal(shot.result.isError, undefined);
+    const meta = JSON.parse(shot.result.content[1].text);
+    assert.deepEqual(meta.timings, {
+      captureMs: 12.5,
+      resizeMs: 3.1,
+      encodeMs: 4.2,
+      totalMs: 20.0,
+    });
+  } finally {
+    server.close();
+  }
+});
