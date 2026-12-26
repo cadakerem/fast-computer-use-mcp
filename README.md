@@ -11,7 +11,7 @@
 - **Zero External Dependencies:** Pure Node.js ESM (`src/server.mjs`) paired with a native C# daemon on Windows (`src/WinCuaHelper.cs`) and a pure-stdlib Python 3 modular daemon on Linux (`src/backends/linux/helper.py`) using system libraries (`ctypes` for `libxkbcommon`, `libX11`, `libXtst`, plus `gi`/`Atspi`, `Pillow`, D-Bus). No third-party npm or pip packages.
 - **UI Automation First (Turbo Mode):** `cua_snapshot_text` returns both the visible window list and the focused window's UI Automation tree (accelerated with `CacheRequest`) in ~100–300 ms — zero screenshots or image tokens required. On Windows, `max_depth` / `depth` represents **effective depth**: unnamed, `AutomationId`-less single-child `Pane` / `Group` wrapper containers do not consume depth budget (allowing Electron/Chromium windows to expose controls inside `Document`).
 - **Native Invoke & Click:** `cua_ui_click` focuses the target window and clicks by accessibility query; pass `use_invoke: true` to try native `InvokePattern` first without moving the cursor.
-- **Action Batching:** `cua_batch` chains up to 25 desktop steps (`focus_window`, `click`, `drag`, `scroll`, `type`, `key`, `wait`) in a single MCP round-trip.
+- **Action Batching:** `cua_batch` chains up to 25 desktop steps (`focus_window`, `click`, `drag`, `scroll`, `type`, `key`, `wait`, `ui_click`, `snapshot_text`, `open_url`, `launch_app`, `wait_for_window`, `wait_for_ui`) within a 45s budget in a single MCP round-trip, with optional `snapshot_text_after`.
 - **Smart Hybrid Screenshots:** Defaults to fast JPEG (`max_width: 1024`, `quality: 78`) and switches to lossless PNG or cropped `region` captures for dense UIs and tiny icons, with automatic `coordinate_space: "image"` mapping.
 - **True Unicode / Turkish Typing:** Uses layout-aware hardware keys in `auto` mode with Win32 `KEYEVENTF_UNICODE` fallback (or explicit `mode: "unicode"` / `mode: "paste"`) so Turkish (`ç, ğ, ı, İ, ö, ş, ü`) and international characters type accurately.
 - **3D Viewport Friendly:** Supports modifier drags (`Alt+Left/Middle/Right`) and `hold_ms` (`10–5000 ms`) for Maya, Blender, and custom-drawn canvases.
@@ -126,7 +126,7 @@ Runs zero-dependency regression and contract tests using `tests/mock-helper.mjs`
 | | `cua_type_text` | Layout-independent Unicode typing (`KEYEVENTF_UNICODE`) |
 | | `cua_press_key` | Single keys or hotkey combos (`ctrl+w`, `ctrl+shift+p`, etc.) with `hold_ms` |
 | **Control & Batching** | `cua_wait` | Wait for a specified duration in milliseconds |
-| | `cua_batch` | Execute up to 25 actions sequentially in a single MCP call |
+| | `cua_batch` | Execute up to 25 actions (including `ui_click`, `snapshot_text`, `open_url`, `launch_app`, `wait_for_window`, `wait_for_ui`) within a 45s budget in a single MCP call |
 
 ### ⚠️ Safety, Failsafe & Known Limitations
 - **Trusted clients only:** Because this server grants an AI agent mouse, keyboard, and window control, use it only with trusted local clients and models.

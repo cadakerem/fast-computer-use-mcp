@@ -259,7 +259,7 @@ test("MCP server preserves action and batch results when screenshot_after fails,
   const server = spawnMcpServer({ MOCK_FAIL_SCREENSHOT: "1" });
   try {
     const init = await server.send("initialize", { protocolVersion: "2024-11-05" });
-    assert.equal(init.result.serverInfo.version, "1.4.1");
+    assert.equal(init.result.serverInfo.version, "1.5.0");
 
     const click = await server.send("tools/call", {
       name: "cua_mouse_click",
