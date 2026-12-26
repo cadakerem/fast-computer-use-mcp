@@ -22,6 +22,7 @@ from backends.linux.common import (
     create_exclusive_private_file,
     get_paste_restore_delay_s,
     get_safe_capture_dir,
+    match_window,
     parse_key_spec,
     parse_layout_from_qdbus_literal,
     predict_portal_request_path,
@@ -273,6 +274,182 @@ class CommonTests(unittest.TestCase):
         snap = d.dispatch("snapshot_text", {})
         self.assertNotIn("bounds", snap["elements"][0])
         self.assertNotIn("center", snap["elements"][0])
+
+    def test_match_window_and_semantics(self):
+        wins = [
+            {"windowId": "x11:1", "title": "Alpha Doc", "process": "chrome"},
+            {"windowId": "x11:2", "title": "Alpha Doc", "process": "kate"},
+            {"windowId": "x11:3", "title": "Beta Doc", "process": "kate"},
+        ]
+        # Title only -> first matching title
+        self.assertEqual(match_window(wins, {"title": "Alpha"})["windowId"], "x11:1")
+        # Process only -> first matching process
+        self.assertEqual(match_window(wins, {"process": "kate"})["windowId"], "x11:2")
+        # Both title and process -> AND
+        self.assertEqual(match_window(wins, {"title": "Beta", "process": "kate"})["windowId"], "x11:3")
+        self.assertIsNone(match_window(wins, {"title": "Beta", "process": "chrome"}))
+        # windowId takes precedence strictly by ID
+        self.assertEqual(match_window(wins, {"windowId": "x11:1", "title": "Nope", "process": "nope"})["windowId"], "x11:1")
+        self.assertIsNone(match_window(wins, {"windowId": "x11:999", "title": "Alpha"}))
+        # Empty criteria returns None
+        self.assertIsNone(match_window(wins, {}))
+
+    def test_atspi_include_value_bounded_password_skip_and_budget(self):
+        class _FakeExt:
+            x = 10
+            y = 10
+            width = 100
+            height = 30
+
+        class _FakeStateSet:
+            def __init__(self, showing=True, enabled=True):
+                self._showing = showing
+                self._enabled = enabled
+
+            def contains(self, state):
+                if state == "SHOWING":
+                    return self._showing
+                if state in ("ENABLED", "SENSITIVE"):
+                    return self._enabled
+                return False
+
+        class _FakeTextIface:
+            def __init__(self, content):
+                self.content = content
+                self.calls = []
+
+            def _char_count(self):
+                return len(self.content)
+
+            def _text_range(self, start, end):
+                self.calls.append((start, end))
+                return self.content[start:end]
+
+            def get_character_count(self):
+                return self._char_count()
+
+            def get_text(self, *_args):
+                # Mirror PyGObject Atspi.Accessible.get_text() shadowing Text.get_text().
+                raise TypeError("Atspi.Accessible.get_text() takes exactly 1 argument (3 given)")
+
+        class _FakeValueIface:
+            def __init__(self, num):
+                self.num = num
+                self.calls = 0
+
+            def _current_value(self):
+                self.calls += 1
+                return self.num
+
+        class _FakeNode:
+            def __init__(self, name, role, children=None, text=None, num=None, auto_id="", role_raises=False):
+                self._name = name
+                self._role = role
+                self._children = children or []
+                self._auto_id = auto_id
+                self._role_raises = role_raises
+                self.text_iface = _FakeTextIface(text) if text is not None else None
+                self.value_iface = _FakeValueIface(num) if num is not None else None
+                self.text_iface_requested = False
+                self.value_iface_requested = False
+
+            def get_name(self):
+                return self._name
+
+            def get_role_name(self):
+                return self._role
+
+            def get_role(self):
+                if self._role_raises:
+                    raise RuntimeError("AT-SPI role IPC failure")
+                return self._role
+
+            def get_accessible_id(self):
+                return self._auto_id
+
+            def get_state_set(self):
+                return _FakeStateSet()
+
+            def get_extents(self, _coord):
+                return _FakeExt()
+
+            def get_child_count(self):
+                return len(self._children)
+
+            def get_child_at_index(self, idx):
+                return self._children[idx]
+
+            def get_text_iface(self):
+                self.text_iface_requested = True
+                return self.text_iface
+
+            def get_value_iface(self):
+                self.value_iface_requested = True
+                return self.value_iface
+
+        normal = _FakeNode("Note", "text", text="A" * 50)
+        secret = _FakeNode("Password", "password text", text="TopSecret99")
+        slider = _FakeNode("Volume", "slider", num=75.0)
+        empty = _FakeNode("Cleared", "text", text="")
+        broken_role = _FakeNode("UnknownRole", "text", text="DoNotLeak", role_raises=True)
+        root = _FakeNode("App", "frame", children=[normal, secret, slider, empty, broken_role])
+
+        adapter = AtspiAdapter.__new__(AtspiAdapter)
+        adapter.available = True
+        adapter.is_enabled = True
+        fake_atspi = mock.MagicMock()
+        fake_atspi.StateType.ENABLED = "ENABLED"
+        fake_atspi.StateType.SENSITIVE = "SENSITIVE"
+        fake_atspi.StateType.FOCUSED = "FOCUSED"
+        fake_atspi.StateType.SHOWING = "SHOWING"
+        fake_atspi.Role.PASSWORD_TEXT = "password text"
+        fake_atspi.Text.get_character_count.side_effect = lambda iface: iface._char_count()
+        fake_atspi.Text.get_text.side_effect = lambda iface, start, end: iface._text_range(start, end)
+        fake_atspi.Value.get_current_value.side_effect = lambda iface: iface._current_value()
+        adapter._Atspi = fake_atspi
+
+        with mock.patch.object(adapter, "_find_target_accessible", return_value=(root, "App", False)):
+            # include_value=False must not request text/value interfaces at all
+            els_off, _, _, _, _ = adapter.walk_tree(None, max_depth=2, include_value=False)
+            self.assertEqual(len(els_off), 5)
+            self.assertFalse(normal.text_iface_requested)
+            self.assertFalse(secret.text_iface_requested)
+            self.assertFalse(slider.value_iface_requested)
+            self.assertFalse(empty.text_iface_requested)
+            self.assertFalse(broken_role.text_iface_requested)
+            for el in els_off:
+                self.assertNotIn("value", el)
+                self.assertNotIn("valueTruncated", el)
+
+            # include_value=True calls Atspi.Text.get_text upfront, skips password/fail-closed role, reads numeric & empty
+            els_on, _, _, _, _ = adapter.walk_tree(None, max_depth=2, include_value=True, max_value_length=12)
+            self.assertEqual(normal.text_iface.calls, [(0, 12)])
+            self.assertEqual(els_on[0]["value"], "A" * 12)
+            self.assertTrue(els_on[0]["valueTruncated"])
+            self.assertFalse(secret.text_iface_requested)
+            self.assertFalse(secret.value_iface_requested)
+            self.assertNotIn("value", els_on[1])
+            self.assertEqual(els_on[2]["value"], "75")
+            self.assertNotIn("valueTruncated", els_on[2])
+            self.assertEqual(els_on[3]["value"], "")
+            self.assertNotIn("valueTruncated", els_on[3])
+            self.assertFalse(broken_role.text_iface_requested)
+            self.assertFalse(broken_role.value_iface_requested)
+            self.assertNotIn("value", els_on[4])
+
+            # query must match only name/automationId, never value
+            els_q, _, _, _, _ = adapter.walk_tree(None, max_depth=2, query="AAAA", include_value=True)
+            self.assertEqual(els_q, [])
+
+            # Total response cap (8000 chars)
+            big_nodes = [_FakeNode(f"Big{i}", "text", text="B" * 2000) for i in range(5)]
+            big_root = _FakeNode("BigApp", "frame", children=big_nodes)
+            with mock.patch.object(adapter, "_find_target_accessible", return_value=(big_root, "BigApp", False)):
+                els_big, _, _, _, _ = adapter.walk_tree(None, max_depth=2, include_value=True, max_value_length=2000)
+                total_len = sum(len(el.get("value", "")) for el in els_big)
+                self.assertEqual(total_len, 8000)
+                self.assertNotIn("value", els_big[4])
+                self.assertTrue(els_big[4]["valueTruncated"])
 
 
 class KeymapTests(unittest.TestCase):

@@ -710,8 +710,8 @@ namespace WinCuaHelper
         {
             List<Dictionary<string, object>> windows = EnumerateAppWindows();
             long targetHwnd = TryGetTargetHwnd(req);
-            string targetTitle = titleOverride != null ? titleOverride : GetString(req, "title", "");
-            string targetProcess = GetString(req, "process", "");
+            string targetTitle = (titleOverride != null ? titleOverride : GetString(req, "title", "")).Trim();
+            string targetProcess = GetString(req, "process", "").Trim();
 
             if (targetHwnd != 0)
             {
@@ -725,27 +725,20 @@ namespace WinCuaHelper
                 return null;
             }
 
-            if (targetTitle.Length > 0)
+            if (targetTitle.Length == 0 && targetProcess.Length == 0)
             {
-                for (int i = 0; i < windows.Count; i++)
-                {
-                    string t = Convert.ToString(windows[i]["title"]);
-                    if (ContainsIgnoreCase(t, targetTitle))
-                    {
-                        return windows[i];
-                    }
-                }
+                return null;
             }
 
-            if (targetProcess.Length > 0)
+            for (int i = 0; i < windows.Count; i++)
             {
-                for (int i = 0; i < windows.Count; i++)
+                string t = Convert.ToString(windows[i]["title"]);
+                string p = Convert.ToString(windows[i]["process"]);
+                bool titleOk = (targetTitle.Length == 0) || ContainsIgnoreCase(t, targetTitle);
+                bool procOk = (targetProcess.Length == 0) || ContainsIgnoreCase(p, targetProcess);
+                if (titleOk && procOk)
                 {
-                    string p = Convert.ToString(windows[i]["process"]);
-                    if (ContainsIgnoreCase(p, targetProcess))
-                    {
-                        return windows[i];
-                    }
+                    return windows[i];
                 }
             }
 
@@ -1458,10 +1451,12 @@ namespace WinCuaHelper
             }
         }
 
+        private const int MaxTotalValueChars = 8000;
+
         private static IntPtr ResolveTargetWindowHwnd(Dictionary<string, object> req, out string windowTitle)
         {
             windowTitle = "";
-            bool hasTarget = HasValue(req, "windowId") || HasValue(req, "hwnd") || GetString(req, "title", "").Length > 0 || GetString(req, "process", "").Length > 0;
+            bool hasTarget = HasValue(req, "windowId") || HasValue(req, "hwnd") || GetString(req, "title", "").Trim().Length > 0 || GetString(req, "process", "").Trim().Length > 0;
             if (hasTarget)
             {
                 Dictionary<string, object> match = FindWindowMatch(req, null);
@@ -1496,14 +1491,21 @@ namespace WinCuaHelper
             string query,
             string controlTypeFilter,
             bool onlyInteractive,
+            bool includeValue,
+            int maxValueLength,
             out bool truncated,
+            out bool anyValueTruncated,
             out List<AutomationElement> matchedElements,
             out int nodesVisited)
         {
             var results = new List<Dictionary<string, object>>();
             matchedElements = new List<AutomationElement>();
             truncated = false;
+            anyValueTruncated = false;
             nodesVisited = 0;
+
+            maxValueLength = Clamp(maxValueLength, 1, 2000);
+            int remainingValueBudget = MaxTotalValueChars;
 
             string qTrim = (query ?? "").Trim();
             string typeLower = (controlTypeFilter ?? "").Trim().ToLowerInvariant();
@@ -1517,6 +1519,12 @@ namespace WinCuaHelper
             cacheReq.Add(AutomationElement.HasKeyboardFocusProperty);
             cacheReq.Add(AutomationElement.IsOffscreenProperty);
             cacheReq.Add(AutomationElement.BoundingRectangleProperty);
+            if (includeValue)
+            {
+                cacheReq.Add(AutomationElement.IsPasswordProperty);
+                cacheReq.Add(ValuePattern.Pattern);
+                cacheReq.Add(ValuePattern.ValueProperty);
+            }
             cacheReq.TreeScope = TreeScope.Element;
             cacheReq.AutomationElementMode = AutomationElementMode.Full;
 
@@ -1683,6 +1691,91 @@ namespace WinCuaHelper
                         node["bounds"] = bounds;
                         node["center"] = PointToDict(bx + bw / 2, by + bh / 2);
                     }
+                    if (includeValue)
+                    {
+                        bool isPassword = true;
+                        try
+                        {
+                            isPassword = el.Cached.IsPassword;
+                        }
+                        catch
+                        {
+                            try
+                            {
+                                isPassword = el.Current.IsPassword;
+                            }
+                            catch
+                            {
+                                isPassword = true;
+                            }
+                        }
+
+                        if (!isPassword)
+                        {
+                            string rawVal = null;
+                            try
+                            {
+                                object patObj;
+                                if (el.TryGetCachedPattern(ValuePattern.Pattern, out patObj) && patObj != null)
+                                {
+                                    ValuePattern vp = (ValuePattern)patObj;
+                                    try
+                                    {
+                                        rawVal = vp.Cached.Value;
+                                    }
+                                    catch
+                                    {
+                                        rawVal = vp.Current.Value;
+                                    }
+                                }
+                                else if (el.TryGetCurrentPattern(ValuePattern.Pattern, out patObj) && patObj != null)
+                                {
+                                    rawVal = ((ValuePattern)patObj).Current.Value;
+                                }
+                            }
+                            catch
+                            {
+                                rawVal = null;
+                            }
+
+                            if (rawVal != null)
+                            {
+                                if (rawVal.Length == 0)
+                                {
+                                    node["value"] = "";
+                                }
+                                else if (remainingValueBudget <= 0)
+                                {
+                                    node["valueTruncated"] = true;
+                                    anyValueTruncated = true;
+                                }
+                                else
+                                {
+                                    int limit = Math.Min(maxValueLength, remainingValueBudget);
+                                    if (rawVal.Length > limit)
+                                    {
+                                        int cut = limit;
+                                        if (cut > 0 && char.IsHighSurrogate(rawVal[cut - 1]))
+                                        {
+                                            cut--;
+                                        }
+                                        if (cut > 0)
+                                        {
+                                            node["value"] = rawVal.Substring(0, cut);
+                                            remainingValueBudget -= cut;
+                                        }
+                                        node["valueTruncated"] = true;
+                                        anyValueTruncated = true;
+                                    }
+                                    else
+                                    {
+                                        node["value"] = rawVal;
+                                        remainingValueBudget -= rawVal.Length;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     results.Add(node);
                     matchedElements.Add(el);
                 }
@@ -1736,6 +1829,8 @@ namespace WinCuaHelper
             string query = GetString(req, "query", "");
             string controlType = GetString(req, "controlType", "");
             bool onlyInteractive = GetBool(req, "onlyInteractive", true);
+            bool includeValue = GetBool(req, "includeValue", false);
+            int maxValueLength = Clamp(GetInt(req, "maxValueLength", 200), 1, 2000);
 
             var sw = Stopwatch.StartNew();
             AutomationElement root = AutomationElement.FromHandle(hwnd);
@@ -1745,10 +1840,11 @@ namespace WinCuaHelper
             }
 
             bool truncated;
+            bool anyValueTruncated;
             List<AutomationElement> ignored;
             int nodesVisited;
             List<Dictionary<string, object>> elements = WalkUiTree(
-                root, maxDepth, maxNodes, timeoutMs, query, controlType, onlyInteractive, out truncated, out ignored, out nodesVisited);
+                root, maxDepth, maxNodes, timeoutMs, query, controlType, onlyInteractive, includeValue, maxValueLength, out truncated, out anyValueTruncated, out ignored, out nodesVisited);
             sw.Stop();
 
             var res = new Dictionary<string, object>();
@@ -1759,6 +1855,10 @@ namespace WinCuaHelper
             res["count"] = elements.Count;
             res["nodesVisited"] = nodesVisited;
             res["truncated"] = truncated;
+            if (anyValueTruncated)
+            {
+                res["valueTruncated"] = true;
+            }
             res["elapsedMs"] = (int)sw.ElapsedMilliseconds;
             res["elements"] = elements;
             return res;
@@ -1802,10 +1902,11 @@ namespace WinCuaHelper
             }
 
             bool truncated;
+            bool ignoredValueTruncated;
             List<AutomationElement> matched;
             int nodesVisited;
             List<Dictionary<string, object>> elements = WalkUiTree(
-                root, maxDepth, maxNodes, timeoutMs, query, controlType, true, out truncated, out matched, out nodesVisited);
+                root, maxDepth, maxNodes, timeoutMs, query, controlType, true, false, 200, out truncated, out ignoredValueTruncated, out matched, out nodesVisited);
 
             if (elements.Count == 0 || index >= elements.Count)
             {
@@ -1902,6 +2003,8 @@ namespace WinCuaHelper
             int timeoutMs = Clamp(GetInt(req, "timeoutMs", 1200), 100, 5000);
             string query = GetString(req, "query", "");
             string controlType = GetString(req, "controlType", "");
+            bool includeValue = GetBool(req, "includeValue", false);
+            int maxValueLength = Clamp(GetInt(req, "maxValueLength", 200), 1, 2000);
 
             AutomationElement root = AutomationElement.FromHandle(hwnd);
             if (root == null)
@@ -1910,10 +2013,11 @@ namespace WinCuaHelper
             }
 
             bool truncated;
+            bool anyValueTruncated;
             List<AutomationElement> ignored;
             int nodesVisited;
             List<Dictionary<string, object>> elements = WalkUiTree(
-                root, maxDepth, maxNodes, timeoutMs, query, controlType, true, out truncated, out ignored, out nodesVisited);
+                root, maxDepth, maxNodes, timeoutMs, query, controlType, true, includeValue, maxValueLength, out truncated, out anyValueTruncated, out ignored, out nodesVisited);
             sw.Stop();
 
             var res = new Dictionary<string, object>();
@@ -1926,6 +2030,10 @@ namespace WinCuaHelper
             res["count"] = elements.Count;
             res["nodesVisited"] = nodesVisited;
             res["truncated"] = truncated;
+            if (anyValueTruncated)
+            {
+                res["valueTruncated"] = true;
+            }
             res["elapsedMs"] = (int)sw.ElapsedMilliseconds;
             res["elements"] = elements;
             return res;

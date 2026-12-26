@@ -336,6 +336,8 @@ class LinuxCuaDaemon:
 
         if cmd == "ui_tree":
             target = self._resolve_target_window(req)
+            include_value = bool(req.get("includeValue", False))
+            max_value_length = clamp(int(req.get("maxValueLength", 200)), 1, 2000)
             elements, _nodes, truncated, matched_title, elapsed_ms = self.a11y.walk_tree(
                 target,
                 max_depth=int(req.get("maxDepth", 4)),
@@ -344,6 +346,8 @@ class LinuxCuaDaemon:
                 query=str(req.get("query", "")),
                 control_type=str(req.get("controlType", "")),
                 only_interactive=bool(req.get("onlyInteractive", True)),
+                include_value=include_value,
+                max_value_length=max_value_length,
             )
             if not getattr(self.display, "has_window_geometry", False):
                 for el in elements:
@@ -357,6 +361,8 @@ class LinuxCuaDaemon:
                 "elapsedMs": elapsed_ms,
                 "elements": elements,
             }
+            if include_value and any(el.get("valueTruncated") for el in elements):
+                out_tree["valueTruncated"] = True
             if not self.a11y.is_enabled:
                 out_tree["warning"] = "org.a11y.Status.IsEnabled is false; Qt/Chromium apps may expose empty accessibility trees."
             return out_tree
@@ -439,6 +445,8 @@ class LinuxCuaDaemon:
             if has_target and target is None:
                 raise RuntimeError("No matching visible window found.")
 
+            include_value = bool(req.get("includeValue", False))
+            max_value_length = clamp(int(req.get("maxValueLength", 200)), 1, 2000)
             elements, _nodes, truncated, matched_title, _el_ms = self.a11y.walk_tree(
                 target,
                 max_depth=int(req.get("maxDepth", 4)),
@@ -447,6 +455,8 @@ class LinuxCuaDaemon:
                 query=str(req.get("query", "")),
                 control_type=str(req.get("controlType", "")),
                 only_interactive=True,
+                include_value=include_value,
+                max_value_length=max_value_length,
             )
             elapsed_ms = round((time.monotonic() - t0) * 1000)
             if not getattr(self.display, "has_window_geometry", False):
@@ -463,6 +473,8 @@ class LinuxCuaDaemon:
                 "elapsedMs": elapsed_ms,
                 "elements": elements,
             }
+            if include_value and any(el.get("valueTruncated") for el in elements):
+                snap_out["valueTruncated"] = True
             if not self.a11y.is_enabled:
                 snap_out["warning"] = "org.a11y.Status.IsEnabled is false; Qt/Chromium apps may expose empty accessibility trees."
             return snap_out

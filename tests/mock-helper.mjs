@@ -104,6 +104,46 @@ rl.on("line", (line) => {
         if (after > 0 && listWindowPolls < after) {
           return reply(id, true, []);
         }
+        if (process.env.MOCK_MULTI_WINDOWS === "1") {
+          return reply(id, true, [
+            {
+              windowId: "mock:1",
+              title: "Alpha Window",
+              process: "chrome",
+              pid: 1001,
+              x: 0,
+              y: 0,
+              width: 800,
+              height: 600,
+              minimized: false,
+              focused: false,
+            },
+            {
+              windowId: "mock:2",
+              title: "Alpha Window",
+              process: "notepad",
+              pid: 1002,
+              x: 10,
+              y: 10,
+              width: 800,
+              height: 600,
+              minimized: false,
+              focused: true,
+            },
+            {
+              windowId: "mock:3",
+              title: "Beta Window",
+              process: "notepad",
+              pid: 1003,
+              x: 20,
+              y: 20,
+              width: 800,
+              height: 600,
+              minimized: false,
+              focused: false,
+            },
+          ]);
+        }
         return reply(id, true, [
           {
             windowId: "mock:1",
@@ -125,6 +165,32 @@ rl.on("line", (line) => {
         if (after > 0 && uiTreePolls < after) {
           return reply(id, true, { windowId: "mock:1", count: 0, truncated: false, elapsedMs: 1, elements: [] });
         }
+        if (req.includeValue) {
+          const maxLen = Math.max(1, Math.min(2000, Number(req.maxValueLength || 200)));
+          const fullVal = "Hello-World-Value-1234567890-ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+          const valTruncated = fullVal.length > maxLen;
+          const normalEl = {
+            name: req.query || "NormalInput",
+            controlType: req.controlType || "Edit",
+            depth: 1,
+            value: valTruncated ? fullVal.slice(0, maxLen) : fullVal,
+          };
+          if (valTruncated) normalEl.valueTruncated = true;
+          const secretEl = {
+            name: "SecretInput",
+            controlType: "Edit",
+            depth: 1,
+          };
+          const out = {
+            windowId: "mock:1",
+            count: 2,
+            truncated: false,
+            elapsedMs: 2,
+            elements: [normalEl, secretEl],
+          };
+          if (valTruncated) out.valueTruncated = true;
+          return reply(id, true, out);
+        }
         return reply(id, true, {
           windowId: "mock:1",
           count: 1,
@@ -139,6 +205,33 @@ rl.on("line", (line) => {
           element: { name: req.query || "Submit", controlType: req.controlType || "Button" },
         });
       case "snapshot_text": {
+        if (req.includeValue) {
+          const maxLen = Math.max(1, Math.min(2000, Number(req.maxValueLength || 200)));
+          const fullVal = "Snapshot-Value-1234567890-ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+          const valTruncated = fullVal.length > maxLen;
+          const normalEl = {
+            name: "NormalInput",
+            controlType: "Edit",
+            depth: 1,
+            value: valTruncated ? fullVal.slice(0, maxLen) : fullVal,
+          };
+          if (valTruncated) normalEl.valueTruncated = true;
+          const secretEl = {
+            name: "SecretInput",
+            controlType: "Edit",
+            depth: 1,
+          };
+          const out = {
+            targetWindowId: "mock:1",
+            windows: [{ windowId: "mock:1", title: "Mock", process: "mockapp", focused: true, minimized: false }],
+            count: 2,
+            truncated: false,
+            elapsedMs: 3,
+            elements: [normalEl, secretEl],
+          };
+          if (valTruncated) out.valueTruncated = true;
+          return reply(id, true, out);
+        }
         const count = Number(req.maxNodes || 80);
         const elements = Array.from({ length: count }, (_, i) => ({
           name: `El-${i}`,

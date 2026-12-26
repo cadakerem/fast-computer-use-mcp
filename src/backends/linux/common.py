@@ -505,7 +505,7 @@ class ClipboardManager:
 
 
 def match_window(windows: List[Dict[str, Any]], req: Dict[str, Any], title_override: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Find matching window by opaque windowId, then title substring, then process substring."""
+    """Find matching window by opaque windowId, or by title AND process substrings."""
     target_id = str(req.get("windowId") or "").strip()
     if target_id:
         for w in windows:
@@ -513,17 +513,16 @@ def match_window(windows: List[Dict[str, Any]], req: Dict[str, Any], title_overr
                 return w
         return None
 
-    title = title_override if title_override is not None else str(req.get("title") or "").strip()
-    if title:
-        for w in windows:
-            if contains_ignore_case(str(w.get("title", "")), title):
-                return w
-
+    title = (title_override if title_override is not None else str(req.get("title") or "")).strip()
     proc = str(req.get("process") or "").strip()
-    if proc:
-        for w in windows:
-            if contains_ignore_case(str(w.get("process", "")), proc):
-                return w
+    if not title and not proc:
+        return None
+
+    for w in windows:
+        title_ok = (not title) or contains_ignore_case(str(w.get("title", "")), title)
+        proc_ok = (not proc) or contains_ignore_case(str(w.get("process", "")), proc)
+        if title_ok and proc_ok:
+            return w
 
     return None
 

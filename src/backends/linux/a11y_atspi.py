@@ -7,10 +7,13 @@ correction when AT-SPI reports window-relative extents at (0, 0).
 from __future__ import annotations
 
 import collections
+import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .common import clamp, contains_ignore_case, get_process_name, log_err
+
+MAX_TOTAL_VALUE_CHARS = 8000
 
 
 # Map AT-SPI role names to UIA-compatible canonical control type names.
@@ -254,6 +257,81 @@ class AtspiAdapter:
             pass
         return (0, 0)
 
+    def _is_password_node(self, node: Any, raw_role: str) -> bool:
+        if (raw_role or "").strip().lower() == "password text":
+            return True
+        try:
+            role_enum = getattr(getattr(self._Atspi, "Role", None), "PASSWORD_TEXT", None)
+            if role_enum is not None and node.get_role() == role_enum:
+                return True
+        except Exception:
+            return True
+        return False
+
+    def _read_node_value(
+        self,
+        node: Any,
+        raw_role: str,
+        max_len: int,
+        remaining_budget: int,
+    ) -> Tuple[Optional[str], bool]:
+        if self._is_password_node(node, raw_role):
+            return None, False
+
+        has_empty_text = False
+        try:
+            text_iface = node.get_text_iface()
+        except Exception:
+            text_iface = None
+        if text_iface is not None:
+            char_count = -1
+            try:
+                char_count = int(self._Atspi.Text.get_character_count(text_iface))
+            except Exception:
+                char_count = -1
+            if char_count == 0:
+                has_empty_text = True
+            elif char_count > 0:
+                if remaining_budget <= 0:
+                    return None, True
+                limit = min(max_len, remaining_budget)
+                end_offset = min(char_count, limit)
+                try:
+                    # Call via Atspi.Text to avoid PyGObject Atspi.Accessible.get_text() shadowing.
+                    val = self._Atspi.Text.get_text(text_iface, 0, end_offset) or ""
+                except Exception:
+                    return None, False
+                was_truncated = char_count > limit or len(val) > limit
+                if len(val) > limit:
+                    val = val[:limit]
+                return (val, was_truncated) if val else (None, was_truncated)
+
+        try:
+            val_iface = node.get_value_iface()
+        except Exception:
+            val_iface = None
+        if val_iface is not None:
+            try:
+                num = self._Atspi.Value.get_current_value(val_iface)
+                if num is not None:
+                    f = float(num)
+                    if math.isfinite(f):
+                        val = str(int(f)) if f.is_integer() else f"{f:g}"
+                        if val:
+                            if remaining_budget <= 0:
+                                return None, True
+                            limit = min(max_len, remaining_budget)
+                            if len(val) > limit:
+                                return val[:limit], True
+                            return val, False
+            except Exception:
+                pass
+
+        if has_empty_text:
+            return "", False
+
+        return None, False
+
     def walk_tree(
         self,
         target_window: Optional[Dict[str, Any]],
@@ -264,6 +342,8 @@ class AtspiAdapter:
         query: str = "",
         control_type: str = "",
         only_interactive: bool = True,
+        include_value: bool = False,
+        max_value_length: int = 200,
     ) -> Tuple[List[Dict[str, Any]], List[Any], bool, str, int]:
         """BFS walk AT-SPI tree. Returns (elements, accessible_nodes, truncated, matched_title, elapsed_ms)."""
         if not self.available or self._Atspi is None:
@@ -284,6 +364,8 @@ class AtspiAdapter:
         off_x, off_y = self._compute_wayland_offset(root, target_window)
         max_depth = clamp(int(max_depth), 1, 10)
         max_nodes = clamp(int(max_nodes), 1, 400)
+        max_value_length = clamp(int(max_value_length), 1, 2000)
+        remaining_value_budget = MAX_TOTAL_VALUE_CHARS
         q_trim = (query or "").strip()
         type_low = (control_type or "").strip().lower()
 
@@ -363,6 +445,13 @@ class AtspiAdapter:
                     if has_bounds:
                         item["bounds"] = {"x": bx, "y": by, "width": bw, "height": bh}
                         item["center"] = {"x": bx + bw // 2, "y": by + bh // 2}
+                    if include_value:
+                        val, val_trunc = self._read_node_value(node, raw_role, max_value_length, remaining_value_budget)
+                        if val is not None:
+                            item["value"] = val
+                            remaining_value_budget -= len(val)
+                        if val_trunc:
+                            item["valueTruncated"] = True
                     elements.append(item)
                     matched_nodes.append(node)
 

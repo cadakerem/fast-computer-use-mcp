@@ -44,7 +44,7 @@ This separation allows Windows (`src/WinCuaHelper.cs`), Linux (future X11/Waylan
 
 ## 4. Platform-Neutral Conventions
 
-- **Opaque window identifiers (`windowId`):** Backends MUST return a string `windowId` for every window (for example `"1442912"` on Windows, `"x11:0x0400001"` on X11, or `"wayland:..."` on Wayland). Backends SHOULD accept `windowId` on `focus_window`, `ui_tree`, `ui_click`, and `snapshot_text`. Linux and other non-Windows backends MUST read `windowId` only and MUST NOT expect `hwnd`, even when X11 window IDs are numeric; `server.mjs` only mirrors numeric `window_id` values to `hwnd` on `win32`.
+- **Opaque window identifiers (`windowId`):** Backends MUST return a string `windowId` for every window (for example `"1442912"` on Windows, `"x11:0x0400001"` on X11, or `"wayland:..."` on Wayland). Backends SHOULD accept `windowId` on `focus_window`, `ui_tree`, `ui_click`, and `snapshot_text`. Linux and other non-Windows backends MUST read `windowId` only and MUST NOT expect `hwnd`, even when X11 window IDs are numeric; `server.mjs` only mirrors numeric `window_id` values to `hwnd` on `win32`. When `windowId` (or `hwnd`) is provided, matching uses ID only; otherwise when both `title` and `process` are provided, **both must match (AND)**.
 - **Coordinates:** Physical/logical virtual-desktop pixels with `(0, 0)` at the primary monitor top-left. Multi-monitor negative coordinates (e.g., monitor to the left of primary) MUST be supported.
 - **Screenshot coordinate mapping:** `screenshot` returns `{ captureRect, imageWidth, imageHeight, scaleX, scaleY }` so `server.mjs` can map `coordinate_space: "image"` back to desktop coordinates.
 - **Canonical key names:** `ctrl`, `alt`, `shift`, `super`/`meta`, `enter`, `esc`, `tab`, `backspace`, `space`, `+` (maps to add key so `ctrl++` does not collide with shifted digits on international layouts such as Turkish Q).
@@ -63,7 +63,7 @@ This separation allows Windows (`src/WinCuaHelper.cs`), Linux (future X11/Waylan
 | `screen_info` | Returns `protocolVersion`, `platform`, `displayServer`, `accessibilityEngine`, `primary`, `virtualScreen`, `monitors[]`, `cursor` |
 | `list_windows` | Returns array of `{ windowId, title, process, pid, x, y, width, height, minimized, focused }` (plus optional `hwnd` on Windows) |
 | `focus_window` | Restores and focuses matching window (`windowId` / `hwnd` / `title` / `process`). MUST throw if focus fails. |
-| `screenshot` | Captures primary/monitor/region/window as JPEG or PNG; returns base64 + `captureRect`, `imageWidth`, `imageHeight`, `scaleX`, `scaleY`, `mimeType`, `bytes`, `cursor`, `savedPath`, plus optional `timings` (`{ captureMs, resizeMs, encodeMs, totalMs }`) |
+| `screenshot` | Captures primary/monitor/region/window as JPEG or PNG; returns base64 + `captureRect`, `imageWidth`, `imageHeight`, `scaleX`, `scaleY`, `mimeType`, `bytes`, `cursor`, `savedPath`, plus optional `timings` (`{ captureMs, resizeMs, encodeMs, totalMs }`). Note: `imageHash` (SHA-256 of encoded bytes) and `if_changed_from` / `unchanged: true` are handled statelessly in `server.mjs` — backends do not need changes. |
 | `mouse_move` | Moves cursor to `{ x, y }` |
 | `mouse_click` | Clicks `{ button, clicks, x?, y?, modifiers? }` |
 | `mouse_down` | Presses and holds `{ button, x?, y? }` |
@@ -72,9 +72,9 @@ This separation allows Windows (`src/WinCuaHelper.cs`), Linux (future X11/Waylan
 | `mouse_scroll` | Scrolls `{ delta, horizontal, x?, y? }` |
 | `type_text` | Types `{ text, intervalMs, pressEnter, mode }` (`auto`/`keys`/`unicode`/`paste`) with loop failsafe |
 | `press_key` | Presses key or combo `{ keys, repeat, holdMs }` with loop failsafe |
-| `ui_tree` | Walks native accessibility tree (`windowId` / `title` / `process` / `query` / `controlType` / `maxDepth` / `maxNodes` / `onlyInteractive` / `timeoutMs`). Optional diagnostic `nodesVisited`. On Windows, `depth`/`maxDepth` reflect effective depth (unnamed, `AutomationId`-less single-child `Pane`/`Group` wrappers are collapsed). |
+| `ui_tree` | Walks native accessibility tree (`windowId` / `title` / `process` / `query` / `controlType` / `maxDepth` / `maxNodes` / `onlyInteractive` / `includeValue` / `maxValueLength` / `timeoutMs`). Optional diagnostic `nodesVisited` and `valueTruncated`. On Windows, `depth`/`maxDepth` reflect effective depth (unnamed, `AutomationId`-less single-child `Pane`/`Group` wrappers are collapsed). `includeValue` is opt-in (default `false`), caps each element at `maxValueLength` (default `200`, max `2000`) and total response values at `8000` chars, and skips password fields (`IsPassword` / `password text`). |
 | `ui_click` | Focuses target window (if coordinate click or minimized), finds element, optionally runs native invoke when `useInvoke && button === "left" && clicks === 1`, else clicks center |
-| `snapshot_text` | 1-shot compact window list + accessibility tree for target/focused window (`targetWindowId`, `windows[]`, `elements[]`, `elapsedMs`, optional `nodesVisited`) |
+| `snapshot_text` | 1-shot compact window list + accessibility tree for target/focused window (`targetWindowId`, `windows[]`, `elements[]`, `elapsedMs`, optional `nodesVisited`, optional `includeValue` / `maxValueLength` / `valueTruncated`) |
 | `open_url` | Opens `http://` or `https://` URL in default browser |
 | `launch_app` | Focuses running app or launches executable (`app`, `args?`, `focusIfRunning`) |
 | `release_all` | Releases only currently held modifier keys and mouse buttons; returns `{ released: true, releasedKeys[], releasedButtons[] }` |

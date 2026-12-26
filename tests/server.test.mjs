@@ -431,3 +431,198 @@ test("cua_batch handles wait_for_* timeout, batch time budget skipped steps, and
     server.close();
   }
 });
+
+test("wait_for_window uses AND semantics for title + process and window_id takes precedence", async () => {
+  const server = spawnMcpServer({ MOCK_MULTI_WINDOWS: "1" });
+  try {
+    await server.send("initialize", { protocolVersion: "2024-11-05" });
+
+    // Title only matches first Alpha (chrome: mock:1)
+    const tOnly = await server.send("tools/call", {
+      name: "cua_batch",
+      arguments: {
+        actions: [{ action: "wait_for_window", title: "Alpha", timeout_ms: 500, poll_ms: 50 }],
+        screenshot_after: false,
+      },
+    });
+    assert.equal(JSON.parse(tOnly.result.content[0].text).steps[0].result.window.windowId, "mock:1");
+
+    // Process only matches first notepad (Alpha: mock:2)
+    const pOnly = await server.send("tools/call", {
+      name: "cua_batch",
+      arguments: {
+        actions: [{ action: "wait_for_window", process: "notepad", timeout_ms: 500, poll_ms: 50 }],
+        screenshot_after: false,
+      },
+    });
+    assert.equal(JSON.parse(pOnly.result.content[0].text).steps[0].result.window.windowId, "mock:2");
+
+    // Both title + process must match (AND) -> Beta + notepad = mock:3
+    const both = await server.send("tools/call", {
+      name: "cua_batch",
+      arguments: {
+        actions: [{ action: "wait_for_window", title: "Beta", process: "notepad", timeout_ms: 500, poll_ms: 50 }],
+        screenshot_after: false,
+      },
+    });
+    assert.equal(JSON.parse(both.result.content[0].text).steps[0].result.window.windowId, "mock:3");
+
+    // Mismatch (Beta + chrome) must time out
+    const mismatch = await server.send("tools/call", {
+      name: "cua_batch",
+      arguments: {
+        actions: [{ action: "wait_for_window", title: "Beta", process: "chrome", timeout_ms: 180, poll_ms: 50 }],
+        screenshot_after: false,
+      },
+    });
+    const mBody = JSON.parse(mismatch.result.content[0].text);
+    assert.equal(mBody.ok, false);
+    assert.match(mBody.steps[0].error, /timed out/i);
+
+    // window_id matches strictly by ID even if title/process would differ
+    const byId = await server.send("tools/call", {
+      name: "cua_batch",
+      arguments: {
+        actions: [{ action: "wait_for_window", window_id: "mock:1", title: "NonExistent", process: "nope", timeout_ms: 500, poll_ms: 50 }],
+        screenshot_after: false,
+      },
+    });
+    assert.equal(JSON.parse(byId.result.content[0].text).steps[0].result.window.windowId, "mock:1");
+  } finally {
+    server.close();
+  }
+});
+
+test("include_value is opt-in, forwards max_value_length, omits password value, and marks truncation", async () => {
+  const server = spawnMcpServer();
+  try {
+    await server.send("initialize", { protocolVersion: "2024-11-05" });
+
+    // Omitted include_value preserves previous output format (no value / valueTruncated)
+    const defaultTree = await server.send("tools/call", {
+      name: "cua_ui_tree",
+      arguments: {},
+    });
+    const defaultBody = JSON.parse(defaultTree.result.content[0].text);
+    assert.equal(defaultBody.valueTruncated, undefined);
+    assert.equal("value" in defaultBody.elements[0], false);
+
+    // Explicit include_value on cua_ui_tree with max_value_length truncation
+    const tree = await server.send("tools/call", {
+      name: "cua_ui_tree",
+      arguments: { include_value: true, max_value_length: 12 },
+    });
+    const treeBody = JSON.parse(tree.result.content[0].text);
+    assert.equal(treeBody.valueTruncated, true);
+    assert.equal(treeBody.elements[0].value.length, 12);
+    assert.equal(treeBody.elements[0].valueTruncated, true);
+    assert.equal("value" in treeBody.elements[1], false, "password element must not expose value");
+
+    // cua_snapshot_text
+    const snap = await server.send("tools/call", {
+      name: "cua_snapshot_text",
+      arguments: { include_value: true, max_value_length: 10 },
+    });
+    const snapBody = JSON.parse(snap.result.content[0].text);
+    assert.equal(snapBody.valueTruncated, true);
+    assert.equal(snapBody.elements[0].value.length, 10);
+    assert.equal("value" in snapBody.elements[1], false);
+
+    // cua_batch wait_for_ui + snapshot_text + snapshot_text_after
+    const batch = await server.send("tools/call", {
+      name: "cua_batch",
+      arguments: {
+        actions: [
+          { action: "wait_for_ui", query: "NormalInput", include_value: true, max_value_length: 8, timeout_ms: 500 },
+          { action: "snapshot_text", include_value: true, max_value_length: 15 },
+        ],
+        snapshot_text_after: true,
+        snapshot_options: { include_value: true, max_value_length: 7 },
+      },
+    });
+    const batchBody = JSON.parse(batch.result.content[0].text);
+    assert.equal(batchBody.batch.ok, true);
+    assert.equal(batchBody.batch.steps[0].result.element.value.length, 8);
+    assert.equal(batchBody.batch.steps[0].result.element.valueTruncated, true);
+    assert.equal(batchBody.batch.steps[1].result.elements[0].value.length, 15);
+    assert.equal(batchBody.batch.steps[1].result.valueTruncated, true);
+    assert.equal(batchBody.snapshot.elements[0].value.length, 7);
+    assert.equal(batchBody.snapshot.valueTruncated, true);
+    assert.equal("value" in batchBody.snapshot.elements[1], false);
+  } finally {
+    server.close();
+  }
+});
+
+test("if_changed_from returns stateless imageHash and omits image block on match", async () => {
+  const server = spawnMcpServer();
+  try {
+    await server.send("initialize", { protocolVersion: "2024-11-05" });
+
+    // Default screenshot returns 64-char hex SHA-256 imageHash and no unchanged flag
+    const first = await server.send("tools/call", {
+      name: "cua_screenshot",
+      arguments: { format: "jpeg" },
+    });
+    assert.equal(first.result.content.length, 2);
+    const firstMeta = JSON.parse(first.result.content[1].text);
+    assert.match(firstMeta.imageHash, /^[0-9a-f]{64}$/);
+    assert.equal(firstMeta.unchanged, undefined);
+
+    // Matching if_changed_from (uppercase + whitespace) omits image block and sets unchanged: true
+    const same = await server.send("tools/call", {
+      name: "cua_screenshot",
+      arguments: {
+        format: "jpeg",
+        if_changed_from: `  ${firstMeta.imageHash.toUpperCase()}  `,
+      },
+    });
+    assert.equal(same.result.content.length, 1);
+    const sameMeta = JSON.parse(same.result.content[0].text);
+    assert.equal(sameMeta.imageHash, firstMeta.imageHash);
+    assert.equal(sameMeta.unchanged, true);
+
+    // Non-matching if_changed_from returns image block normally
+    const diff = await server.send("tools/call", {
+      name: "cua_screenshot",
+      arguments: {
+        format: "jpeg",
+        if_changed_from: "0".repeat(64),
+      },
+    });
+    assert.equal(diff.result.content.length, 2);
+    const diffMeta = JSON.parse(diff.result.content[1].text);
+    assert.equal(diffMeta.unchanged, undefined);
+
+    // cua_mouse_click with screenshot_after + matching if_changed_from omits image block
+    const click = await server.send("tools/call", {
+      name: "cua_mouse_click",
+      arguments: {
+        x: 10,
+        y: 20,
+        screenshot_after: true,
+        screenshot_options: { if_changed_from: firstMeta.imageHash },
+      },
+    });
+    assert.equal(click.result.content.length, 1);
+    const clickBody = JSON.parse(click.result.content[0].text);
+    assert.equal(clickBody.screenshot.unchanged, true);
+    assert.equal(clickBody.screenshot.imageHash, firstMeta.imageHash);
+
+    // cua_batch with screenshot_after + matching if_changed_from omits image block
+    const batch = await server.send("tools/call", {
+      name: "cua_batch",
+      arguments: {
+        actions: [{ action: "wait", ms: 10 }],
+        screenshot_after: true,
+        screenshot_options: { if_changed_from: firstMeta.imageHash },
+      },
+    });
+    assert.equal(batch.result.content.length, 1);
+    const batchBody = JSON.parse(batch.result.content[0].text);
+    assert.equal(batchBody.screenshot.unchanged, true);
+    assert.equal(batchBody.screenshot.imageHash, firstMeta.imageHash);
+  } finally {
+    server.close();
+  }
+});
