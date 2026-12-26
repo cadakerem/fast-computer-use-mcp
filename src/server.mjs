@@ -358,6 +358,26 @@ async function assertCapability(capName, detail = "") {
   }
 }
 
+function normalizeTurkishLower(s) {
+  return String(s || "")
+    .normalize("NFC")
+    .replace(/İ/g, "i")
+    .replace(/I/g, "ı")
+    .toLowerCase()
+    .replace(/i\u0307/g, "i");
+}
+
+function containsIgnoreCase(haystack, needle) {
+  if (!needle) return true;
+  if (!haystack) return false;
+  const h = String(haystack).normalize("NFC");
+  const n = String(needle).normalize("NFC");
+  return (
+    h.toLowerCase().includes(n.toLowerCase()) ||
+    normalizeTurkishLower(h).includes(normalizeTurkishLower(n))
+  );
+}
+
 export function applyWindowTarget(payload, args = {}, platform = process.platform) {
   const hasWindowId = args.window_id !== undefined && args.window_id !== null && String(args.window_id).trim() !== "";
   const hasHwnd = args.hwnd !== undefined && args.hwnd !== null;
@@ -446,6 +466,28 @@ const SCREENSHOT_OPTIONS_SCHEMA = {
   additionalProperties: false,
 };
 
+const WINDOW_ID_SCHEMA = {
+  oneOf: [{ type: "string" }, { type: "integer" }],
+  description: "Opaque window ID from cua_list_windows (platform-independent; replaces Windows-only hwnd).",
+};
+
+const SNAPSHOT_OPTIONS_SCHEMA = {
+  type: "object",
+  description: "Optional snapshot_text options when snapshot_text_after is true.",
+  properties: {
+    title: { type: "string", description: "Case-insensitive window title substring." },
+    process: { type: "string", description: "Case-insensitive process name substring." },
+    window_id: WINDOW_ID_SCHEMA,
+    hwnd: { type: "integer", description: "Legacy Windows handle alias from cua_list_windows." },
+    query: { type: "string", description: "Optional substring filter matching element name or automationId." },
+    control_type: { type: "string", description: "Optional control type filter." },
+    max_depth: { type: "integer", minimum: 1, maximum: 10, default: 4 },
+    max_nodes: { type: "integer", minimum: 1, maximum: 400, default: 60 },
+    timeout_ms: { type: "integer", minimum: 100, maximum: 5000, default: 1200 },
+  },
+  additionalProperties: false,
+};
+
 const AFTER_ACTION_PROPS = {
   wait_ms: {
     type: "integer",
@@ -460,11 +502,12 @@ const AFTER_ACTION_PROPS = {
     description: "If true, captures and returns a screenshot right after this action so you save an entire LLM turn.",
   },
   screenshot_options: SCREENSHOT_OPTIONS_SCHEMA,
-};
-
-const WINDOW_ID_SCHEMA = {
-  oneOf: [{ type: "string" }, { type: "integer" }],
-  description: "Opaque window ID from cua_list_windows (platform-independent; replaces Windows-only hwnd).",
+  snapshot_text_after: {
+    type: "boolean",
+    default: false,
+    description: "If true, captures and returns a compact UI Automation / AT-SPI2 text snapshot right after this action (suppresses screenshot_after when screenshot_after is omitted).",
+  },
+  snapshot_options: SNAPSHOT_OPTIONS_SCHEMA,
 };
 
 export const TOOLS = [
@@ -664,7 +707,7 @@ export const TOOLS = [
   {
     name: "cua_batch",
     description:
-      "Execute up to 25 desktop actions sequentially in a single MCP call (focus_window, move, click, down, up, drag, scroll, type, key, wait) and optionally capture a final screenshot. Greatly reduces round-trips.",
+      "Execute up to 25 desktop actions sequentially in a single MCP call (focus_window, move, click, down, up, drag, scroll, type, key, wait, ui_click, snapshot_text, open_url, launch_app, wait_for_window, wait_for_ui) within a 45s wall-clock budget, and optionally capture a final screenshot or text snapshot.",
     inputSchema: {
       type: "object",
       properties: {
@@ -678,7 +721,24 @@ export const TOOLS = [
             properties: {
               action: {
                 type: "string",
-                enum: ["focus_window", "move", "click", "down", "up", "drag", "scroll", "type", "key", "wait"],
+                enum: [
+                  "focus_window",
+                  "move",
+                  "click",
+                  "down",
+                  "up",
+                  "drag",
+                  "scroll",
+                  "type",
+                  "key",
+                  "wait",
+                  "ui_click",
+                  "snapshot_text",
+                  "open_url",
+                  "launch_app",
+                  "wait_for_window",
+                  "wait_for_ui",
+                ],
               },
               x: { type: "number" },
               y: { type: "number" },
@@ -716,6 +776,19 @@ export const TOOLS = [
               hwnd: { type: "integer" },
               ms: { type: "integer", minimum: 0, maximum: 10000 },
               coordinate_space: COORDINATE_SPACE_SCHEMA,
+              query: { type: "string" },
+              control_type: { type: "string" },
+              index: { type: "integer", minimum: 0 },
+              use_invoke: { type: "boolean" },
+              max_depth: { type: "integer", minimum: 1, maximum: 10 },
+              max_nodes: { type: "integer", minimum: 1, maximum: 400 },
+              only_interactive: { type: "boolean" },
+              timeout_ms: { type: "integer", minimum: 100, maximum: 30000 },
+              poll_ms: { type: "integer", minimum: 50, maximum: 1000 },
+              url: { type: "string" },
+              app: { type: "string" },
+              args: { type: "string" },
+              focus_if_running: { type: "boolean" },
             },
             required: ["action"],
           },
@@ -724,6 +797,19 @@ export const TOOLS = [
         stop_on_error: { type: "boolean", default: true },
         screenshot_after: { type: "boolean", default: true },
         screenshot_options: SCREENSHOT_OPTIONS_SCHEMA,
+        snapshot_text_after: {
+          type: "boolean",
+          default: false,
+          description: "If true, captures a compact snapshot_text after the batch; suppresses screenshot_after when screenshot_after is omitted.",
+        },
+        snapshot_options: SNAPSHOT_OPTIONS_SCHEMA,
+        max_duration_ms: {
+          type: "integer",
+          minimum: 1000,
+          maximum: 45000,
+          default: 45000,
+          description: "Total batch wall-clock budget in milliseconds (capped at 45000ms).",
+        },
       },
       required: ["actions"],
       additionalProperties: false,
@@ -886,34 +972,85 @@ async function captureScreenshot(opts = {}) {
   };
 }
 
+async function captureSnapshotText(opts = {}, defaultMaxNodes = 60, maxCapNodes = 400, batchDeadline = null) {
+  await assertCapability("uiTree");
+  const payload = {};
+  if (opts.title !== undefined) payload.title = opts.title;
+  if (opts.process !== undefined) payload.process = opts.process;
+  applyWindowTarget(payload, opts);
+  if (opts.query !== undefined) payload.query = opts.query;
+  if (opts.control_type !== undefined) payload.controlType = opts.control_type;
+  if (opts.max_depth !== undefined) payload.maxDepth = opts.max_depth;
+  const reqMaxNodes = opts.max_nodes !== undefined ? Number(opts.max_nodes) : defaultMaxNodes;
+  payload.maxNodes = Math.max(1, Math.min(maxCapNodes, reqMaxNodes));
+  if (opts.timeout_ms !== undefined) {
+    payload.timeoutMs = Math.max(100, Math.min(5000, Number(opts.timeout_ms)));
+  }
+  if (batchDeadline !== null) {
+    const rem = Math.max(100, batchDeadline - Date.now());
+    payload.timeoutMs = Math.min(payload.timeoutMs !== undefined ? payload.timeoutMs : 1200, rem);
+  }
+  const res = await helper.call("snapshot_text", payload);
+  if (res && Array.isArray(res.elements) && res.elements.length > maxCapNodes) {
+    res.elements = res.elements.slice(0, maxCapNodes);
+    res.count = res.elements.length;
+    res.truncated = true;
+  }
+  return res;
+}
+
 async function maybeAppendScreenshot(actionResult, args = {}) {
   const waitMs = args.wait_ms !== undefined ? Math.max(0, Math.min(10000, Number(args.wait_ms))) : 0;
   if (waitMs > 0) {
     await new Promise((resolve) => setTimeout(resolve, waitMs));
   }
-  if (!args.screenshot_after) {
+  const wantSnapshot = Boolean(args.snapshot_text_after);
+  const wantShot = Boolean(args.screenshot_after);
+  if (!wantShot && !wantSnapshot) {
     return jsonText(actionResult);
   }
-  try {
-    const shot = await captureScreenshot(args.screenshot_options || {});
+
+  let shot = null;
+  let shotErr = null;
+  if (wantShot) {
+    try {
+      shot = await captureScreenshot(args.screenshot_options || {});
+    } catch (err) {
+      shotErr = err && err.message ? err.message : String(err);
+    }
+  }
+
+  let snapshot = null;
+  let snapErr = null;
+  if (wantSnapshot) {
+    try {
+      snapshot = await captureSnapshotText(args.snapshot_options || {}, 60, 60);
+    } catch (err) {
+      snapErr = err && err.message ? err.message : String(err);
+    }
+  }
+
+  const out = { action: actionResult };
+  if (shot) out.screenshot = shot.meta;
+  if (shotErr) out.screenshotError = shotErr;
+  if (snapshot) out.snapshot = snapshot;
+  if (snapErr) out.snapshotError = snapErr;
+
+  if (shot) {
     return {
       content: [
         shot.imageBlock,
         {
           type: "text",
-          text: JSON.stringify({ action: actionResult, screenshot: shot.meta }, null, 2),
+          text: JSON.stringify(out, null, 2),
         },
       ],
     };
-  } catch (shotErr) {
-    return jsonText({
-      action: actionResult,
-      screenshotError: shotErr && shotErr.message ? shotErr.message : String(shotErr),
-    });
   }
+  return jsonText(out);
 }
 
-async function executeSingleAction(name, args = {}, defaultSpace = "screen") {
+async function executeSingleAction(name, args = {}, defaultSpace = "screen", batchDeadline = null) {
   const space = args.coordinate_space || defaultSpace;
   switch (name) {
     case "focus_window": {
@@ -1007,9 +1144,147 @@ async function executeSingleAction(name, args = {}, defaultSpace = "screen") {
       return helper.call("press_key", payload);
     }
     case "wait": {
-      const ms = Math.max(0, Math.min(10000, Number(args.ms !== undefined ? args.ms : 500)));
+      let ms = Math.max(0, Math.min(10000, Number(args.ms !== undefined ? args.ms : 500)));
+      if (batchDeadline !== null) {
+        ms = Math.max(0, Math.min(ms, batchDeadline - Date.now()));
+      }
       await new Promise((resolve) => setTimeout(resolve, ms));
       return { waitedMs: ms };
+    }
+    case "ui_click": {
+      await assertCapability("uiTree");
+      if (args.use_invoke) {
+        await assertCapability("uiInvoke", "set use_invoke: false");
+      }
+      const payload = {
+        button: args.button || "left",
+        clicks: args.clicks !== undefined ? args.clicks : 1,
+        useInvoke: Boolean(args.use_invoke),
+      };
+      if (args.query !== undefined) payload.query = args.query;
+      if (args.control_type !== undefined) payload.controlType = args.control_type;
+      if (args.index !== undefined) payload.index = args.index;
+      if (args.title !== undefined) payload.title = args.title;
+      if (args.process !== undefined) payload.process = args.process;
+      applyWindowTarget(payload, args);
+      if (args.max_depth !== undefined) payload.maxDepth = args.max_depth;
+      if (args.max_nodes !== undefined) payload.maxNodes = args.max_nodes;
+      if (args.timeout_ms !== undefined) {
+        payload.timeoutMs = Math.max(100, Math.min(5000, Number(args.timeout_ms)));
+      }
+      if (batchDeadline !== null) {
+        const rem = Math.max(100, batchDeadline - Date.now());
+        payload.timeoutMs = Math.min(payload.timeoutMs !== undefined ? payload.timeoutMs : 2500, rem);
+      }
+      return helper.call("ui_click", payload);
+    }
+    case "snapshot_text": {
+      return captureSnapshotText(args, 60, 60, batchDeadline);
+    }
+    case "open_url": {
+      await assertCapability("openUrl");
+      return helper.call("open_url", { url: args.url });
+    }
+    case "launch_app": {
+      await assertCapability("launchApp");
+      const payload = {
+        app: args.app,
+        focusIfRunning: args.focus_if_running !== undefined ? Boolean(args.focus_if_running) : true,
+      };
+      if (args.args !== undefined) payload.args = args.args;
+      return helper.call("launch_app", payload);
+    }
+    case "wait_for_window": {
+      const hasWindowId = args.window_id !== undefined && args.window_id !== null && String(args.window_id).trim() !== "";
+      const hasHwnd = args.hwnd !== undefined && args.hwnd !== null;
+      const targetTitle = args.title !== undefined ? String(args.title).trim() : "";
+      const targetProcess = args.process !== undefined ? String(args.process).trim() : "";
+      if (!hasWindowId && !hasHwnd && !targetTitle && !targetProcess) {
+        throw new Error("wait_for_window requires at least one of 'window_id', 'hwnd', 'title', or 'process'.");
+      }
+      const stepTimeout = Math.max(100, Math.min(30000, Number(args.timeout_ms !== undefined ? args.timeout_ms : 5000)));
+      const pollMs = Math.max(50, Math.min(1000, Number(args.poll_ms !== undefined ? args.poll_ms : 150)));
+      const start = Date.now();
+      const deadline = batchDeadline !== null ? Math.min(start + stepTimeout, batchDeadline) : start + stepTimeout;
+      let polls = 0;
+
+      while (true) {
+        if (polls > 0 && Date.now() >= deadline) break;
+        polls++;
+        const wins = await helper.call("list_windows");
+        const list = Array.isArray(wins) ? wins : [];
+        let match = null;
+        if (hasWindowId || hasHwnd) {
+          const wantWid = hasWindowId ? String(args.window_id).trim() : String(args.hwnd);
+          const wantHwnd = hasHwnd ? Number(args.hwnd) : (process.platform === "win32" && /^\d+$/.test(wantWid) ? Number(wantWid) : null);
+          match = list.find((w) => String(w.windowId) === wantWid || (wantHwnd !== null && Number(w.hwnd) === wantHwnd)) || null;
+        }
+        if (!match && targetTitle) {
+          match = list.find((w) => containsIgnoreCase(w.title, targetTitle)) || null;
+        }
+        if (!match && targetProcess) {
+          match = list.find((w) => containsIgnoreCase(w.process, targetProcess)) || null;
+        }
+        if (match) {
+          return { matched: true, window: match, waitedMs: Date.now() - start, polls };
+        }
+        const rem = deadline - Date.now();
+        if (rem <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, rem)));
+      }
+      throw new Error(`wait_for_window timed out after ${Date.now() - start}ms`);
+    }
+    case "wait_for_ui": {
+      await assertCapability("uiTree");
+      const query = args.query !== undefined ? String(args.query).trim() : "";
+      const controlType = args.control_type !== undefined ? String(args.control_type).trim() : "";
+      if (!query && !controlType) {
+        throw new Error("wait_for_ui requires 'query' or 'control_type'.");
+      }
+      const stepTimeout = Math.max(100, Math.min(30000, Number(args.timeout_ms !== undefined ? args.timeout_ms : 5000)));
+      const pollMs = Math.max(50, Math.min(1000, Number(args.poll_ms !== undefined ? args.poll_ms : 150)));
+      const idx = Math.max(0, Number(args.index !== undefined ? args.index : 0));
+      const start = Date.now();
+      const deadline = batchDeadline !== null ? Math.min(start + stepTimeout, batchDeadline) : start + stepTimeout;
+      let polls = 0;
+
+      while (true) {
+        const rem = deadline - Date.now();
+        if (polls > 0 && rem <= 0) break;
+        polls++;
+        const payload = {};
+        if (args.title !== undefined) payload.title = args.title;
+        if (args.process !== undefined) payload.process = args.process;
+        applyWindowTarget(payload, args);
+        if (query) payload.query = query;
+        if (controlType) payload.controlType = controlType;
+        if (args.max_depth !== undefined) payload.maxDepth = args.max_depth;
+        if (args.max_nodes !== undefined) payload.maxNodes = args.max_nodes;
+        if (args.only_interactive !== undefined) payload.onlyInteractive = args.only_interactive;
+        payload.timeoutMs = Math.max(100, Math.min(1000, Math.max(100, rem)));
+
+        try {
+          const res = await helper.call("ui_tree", payload);
+          if (res && Array.isArray(res.elements) && res.elements.length > idx) {
+            return {
+              matched: true,
+              element: res.elements[idx],
+              count: res.elements.length,
+              waitedMs: Date.now() - start,
+              polls,
+            };
+          }
+        } catch (pollErr) {
+          const msg = pollErr && pollErr.message ? pollErr.message : String(pollErr);
+          if (!/no matching visible window|window not found|timed?\s*out/i.test(msg)) {
+            throw pollErr;
+          }
+        }
+        const remAfter = deadline - Date.now();
+        if (remAfter <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remAfter)));
+      }
+      throw new Error(`wait_for_ui timed out after ${Date.now() - start}ms`);
     }
     default:
       throw new Error(`Unknown batch action: ${name}`);
@@ -1099,13 +1374,30 @@ async function handleToolCall(name, args = {}) {
       }
       const stopOnError = args.stop_on_error !== undefined ? Boolean(args.stop_on_error) : true;
       const defaultSpace = args.coordinate_space || "screen";
+      const budgetMs = Math.max(
+        1000,
+        Math.min(45000, Number(args.max_duration_ms !== undefined ? args.max_duration_ms : 45000))
+      );
+      const batchDeadline = Date.now() + budgetMs;
       const steps = [];
       let failed = false;
 
       for (let i = 0; i < list.length; i++) {
+        if (Date.now() >= batchDeadline) {
+          failed = true;
+          for (let j = i; j < list.length; j++) {
+            steps.push({
+              index: j,
+              action: (list[j] && list[j].action) || "unknown",
+              ok: false,
+              skipped: "batch time budget",
+            });
+          }
+          break;
+        }
         const step = list[i];
         try {
-          const result = await executeSingleAction(step.action, step, defaultSpace);
+          const result = await executeSingleAction(step.action, step, defaultSpace, batchDeadline);
           steps.push({ index: i, action: step.action, ok: true, result });
         } catch (err) {
           failed = true;
@@ -1123,32 +1415,57 @@ async function handleToolCall(name, args = {}) {
 
       const summary = {
         total: list.length,
-        executed: steps.length,
+        executed: steps.filter((s) => !s.skipped).length,
         ok: !failed,
         steps,
       };
 
-      const wantShot = args.screenshot_after !== undefined ? Boolean(args.screenshot_after) : true;
-      if (!wantShot) {
+      const wantSnapshot = Boolean(args.snapshot_text_after);
+      const wantShot = args.screenshot_after !== undefined
+        ? Boolean(args.screenshot_after)
+        : !wantSnapshot;
+      if (!wantShot && !wantSnapshot) {
         return jsonText(summary);
       }
-      try {
-        const shot = await captureScreenshot(args.screenshot_options || {});
+
+      let shot = null;
+      let shotErr = null;
+      if (wantShot) {
+        try {
+          shot = await captureScreenshot(args.screenshot_options || {});
+        } catch (err) {
+          shotErr = err && err.message ? err.message : String(err);
+        }
+      }
+
+      let snapshot = null;
+      let snapErr = null;
+      if (wantSnapshot) {
+        try {
+          snapshot = await captureSnapshotText(args.snapshot_options || {}, 60, 60);
+        } catch (err) {
+          snapErr = err && err.message ? err.message : String(err);
+        }
+      }
+
+      const out = { batch: summary };
+      if (shot) out.screenshot = shot.meta;
+      if (shotErr) out.screenshotError = shotErr;
+      if (snapshot) out.snapshot = snapshot;
+      if (snapErr) out.snapshotError = snapErr;
+
+      if (shot) {
         return {
           content: [
             shot.imageBlock,
             {
               type: "text",
-              text: JSON.stringify({ batch: summary, screenshot: shot.meta }, null, 2),
+              text: JSON.stringify(out, null, 2),
             },
           ],
         };
-      } catch (shotErr) {
-        return jsonText({
-          batch: summary,
-          screenshotError: shotErr && shotErr.message ? shotErr.message : String(shotErr),
-        });
       }
+      return jsonText(out);
     }
 
     case "cua_ui_tree": {

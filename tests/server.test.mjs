@@ -308,3 +308,126 @@ test("MCP server forwards optional screenshot timings metadata", async () => {
     server.close();
   }
 });
+
+test("tools/list keeps tool count at 19 after cua_batch extensions", async () => {
+  const server = spawnMcpServer();
+  try {
+    await server.send("initialize", { protocolVersion: "2024-11-05" });
+    const list = await server.send("tools/list", {});
+    assert.equal(list.result.tools.length, 19);
+  } finally {
+    server.close();
+  }
+});
+
+test("cua_batch supports new actions, wait_for_* polling, bounded snapshot, and snapshot_text_after", async () => {
+  const server = spawnMcpServer({ MOCK_WINDOW_AFTER_POLLS: "2", MOCK_UI_AFTER_POLLS: "2" });
+  try {
+    await server.send("initialize", { protocolVersion: "2024-11-05" });
+    const res = await server.send("tools/call", {
+      name: "cua_batch",
+      arguments: {
+        actions: [
+          { action: "launch_app", app: "notepad", args: "a.txt" },
+          { action: "open_url", url: "https://example.com" },
+          { action: "wait_for_window", title: "indir", poll_ms: 50, timeout_ms: 1000 },
+          { action: "wait_for_ui", query: "Save", poll_ms: 50, timeout_ms: 1000 },
+          { action: "ui_click", query: "Save", use_invoke: true },
+          { action: "snapshot_text", max_nodes: 120 },
+        ],
+        snapshot_text_after: true,
+      },
+    });
+    assert.equal(res.result.isError, undefined);
+    // snapshot_text_after suppresses screenshot when screenshot_after is omitted -> only text content block
+    assert.equal(res.result.content.length, 1);
+    const body = JSON.parse(res.result.content[0].text);
+    assert.equal(body.batch.ok, true);
+    assert.equal(body.batch.executed, 6);
+    assert.equal(body.batch.steps[2].result.polls, 2);
+    assert.equal(body.batch.steps[3].result.polls, 2);
+    assert.equal(body.batch.steps[4].result.method, "invoke");
+    assert.ok(body.batch.steps[5].result.elements.length <= 60, "batch snapshot_text must cap elements to 60");
+    assert.ok(body.snapshot && Array.isArray(body.snapshot.elements));
+    assert.equal(body.screenshot, undefined);
+
+    // Explicit screenshot_after: true + snapshot_text_after: true returns both
+    const both = await server.send("tools/call", {
+      name: "cua_batch",
+      arguments: {
+        actions: [{ action: "open_url", url: "https://example.com" }],
+        screenshot_after: true,
+        snapshot_text_after: true,
+      },
+    });
+    assert.equal(both.result.content.length, 2);
+    const bothBody = JSON.parse(both.result.content[1].text);
+    assert.ok(bothBody.screenshot);
+    assert.ok(bothBody.snapshot);
+  } finally {
+    server.close();
+  }
+});
+
+test("cua_batch handles wait_for_* timeout, batch time budget skipped steps, and capability checks", async () => {
+  const server = spawnMcpServer({ MOCK_WINDOW_AFTER_POLLS: "99", MOCK_DISABLE_CAPS: "openUrl,launchApp,uiTree" });
+  try {
+    await server.send("initialize", { protocolVersion: "2024-11-05" });
+
+    // Timeout returns ok:false and respects stop_on_error
+    const timedOut = await server.send("tools/call", {
+      name: "cua_batch",
+      arguments: {
+        actions: [
+          { action: "wait_for_window", title: "never", poll_ms: 50, timeout_ms: 150 },
+          { action: "wait", ms: 50 },
+        ],
+        stop_on_error: true,
+        screenshot_after: false,
+      },
+    });
+    const toBody = JSON.parse(timedOut.result.content[0].text);
+    assert.equal(toBody.ok, false);
+    assert.equal(toBody.executed, 1);
+    assert.match(toBody.steps[0].error, /timed out/i);
+
+    // Capability enforcement for new batch actions
+    const capRes = await server.send("tools/call", {
+      name: "cua_batch",
+      arguments: {
+        actions: [
+          { action: "open_url", url: "https://example.com" },
+          { action: "launch_app", app: "calc" },
+          { action: "ui_click", query: "OK" },
+        ],
+        stop_on_error: false,
+        screenshot_after: false,
+      },
+    });
+    const capBody = JSON.parse(capRes.result.content[0].text);
+    assert.equal(capBody.ok, false);
+    assert.match(capBody.steps[0].error, /does not support openUrl/);
+    assert.match(capBody.steps[1].error, /does not support launchApp/);
+    assert.match(capBody.steps[2].error, /does not support uiTree/);
+
+    // Total budget marks remaining steps as skipped: "batch time budget"
+    const budgetRes = await server.send("tools/call", {
+      name: "cua_batch",
+      arguments: {
+        actions: [
+          { action: "wait", ms: 650 },
+          { action: "wait", ms: 650 },
+          { action: "wait", ms: 650 },
+        ],
+        max_duration_ms: 1000,
+        screenshot_after: false,
+      },
+    });
+    const bBody = JSON.parse(budgetRes.result.content[0].text);
+    assert.equal(bBody.ok, false);
+    const skipped = bBody.steps.filter((s) => s.skipped === "batch time budget");
+    assert.ok(skipped.length >= 1, "expected at least one step skipped for batch time budget");
+  } finally {
+    server.close();
+  }
+});

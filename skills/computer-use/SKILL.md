@@ -9,7 +9,7 @@ You have direct access to the local desktop through the `computer-use` MCP tools
 
 ## Turbo / Low-Latency Workflow (Default — Fewest Turns)
 
-- **Avoid unnecessary screenshots:** Each screenshot triggers a disk offload + an extra `read_file` turn. Set `screenshot_after: false` on `cua_batch` and action tools unless you genuinely need pixel coordinates.
+- **Avoid unnecessary screenshots:** Each screenshot triggers a disk offload + an extra `read_file` turn. Pass `snapshot_text_after: true` (suppresses `screenshot_after` when omitted) or `screenshot_after: false` on `cua_batch` and action tools unless you genuinely need pixel coordinates.
 - **Open URLs & apps in 1 call:**
   - Use `cua_open_url` to open any `http://` / `https://` URL directly in the default browser (~30–50 ms, zero screenshots).
   - Use `cua_launch_app` to focus a running app or launch a new one directly (~30–50 ms, zero screenshots).
@@ -24,8 +24,8 @@ You have direct access to the local desktop through the `computer-use` MCP tools
    - Use `cua_ui_tree` to read button, menu, tab, and text field names + exact center coordinates without taking a screenshot (~50–300 ms).
    - Use `cua_ui_click` to click directly by accessibility `query` / `control_type` (set `use_invoke: true` to try native `InvokePattern` first).
 2. **Batch Actions to Save Turns:**
-   - Use `cua_batch` to chain multiple steps (`focus_window`, `click`, `type`, `key`, `wait`, `drag`, `scroll`) in **one MCP call** and automatically capture the final screenshot (`screenshot_after: true`).
-   - Individual action tools (`cua_mouse_click`, `cua_mouse_drag`, `cua_mouse_scroll`, `cua_type_text`, `cua_press_key`, `cua_focus_window`, `cua_ui_click`) also support `wait_ms` and `screenshot_after: true`.
+   - Use `cua_batch` to chain up to 25 steps (`focus_window`, `click`, `type`, `key`, `wait`, `drag`, `scroll`, `ui_click`, `snapshot_text`, `open_url`, `launch_app`, `wait_for_window`, `wait_for_ui`) in **one MCP call** (45s total budget). For backwards compatibility `cua_batch` defaults to `screenshot_after: true`; pass `snapshot_text_after: true` (suppresses the screenshot when `screenshot_after` is omitted) or `screenshot_after: false` for faster text-only flows.
+   - Individual action tools (`cua_mouse_click`, `cua_mouse_drag`, `cua_mouse_scroll`, `cua_type_text`, `cua_press_key`, `cua_focus_window`, `cua_ui_click`) also support `wait_ms`, `snapshot_text_after`, and `screenshot_after`.
 3. **Smart Screenshot Format:**
    - Default `cua_screenshot` is fast **JPEG (`quality: 78`, `max_width: 1024`)** — 4–6× smaller than PNG for normal navigation.
    - For tiny icons, dense menus, or pixel-exact text, crop with `region: { x, y, width, height }`, `max_width: 0`, and `format: "png"`.
@@ -43,6 +43,7 @@ You have direct access to the local desktop through the `computer-use` MCP tools
 ## Typing & Hotkeys
 
 - `cua_type_text` uses `mode: "auto"` by default (layout-aware hardware keys + `KEYEVENTF_UNICODE` fallback), and also supports explicit `mode: "unicode"` or `mode: "paste"` so **Turkish characters (`ç, ğ, ı, İ, ö, ş, ü`)** work accurately regardless of keyboard layout.
+- For **long plain text** (messages, paragraphs, code blocks), prefer `mode: "paste"` for speed — avoid `mode: "paste"` for passwords/secrets (clipboard history) or apps/terminals that block paste.
 - `cua_press_key` accepts `'enter'`, `'esc'`, `'ctrl+s'`, `'ctrl+shift+p'`, `'alt+tab'`, or key arrays.
 
 ## Safety & Failsafe

@@ -5,6 +5,9 @@ const rl = readline.createInterface({
   crlfDelay: Infinity,
 });
 
+let listWindowPolls = 0;
+let uiTreePolls = 0;
+
 function reply(id, ok, payload) {
   const msg = ok ? { id, ok: true, result: payload } : { id, ok: false, error: payload };
   process.stdout.write(JSON.stringify(msg) + "\n");
@@ -95,6 +98,66 @@ rl.on("line", (line) => {
           hwnd: req.hwnd ?? null,
           focused: true,
         });
+      case "list_windows": {
+        listWindowPolls++;
+        const after = Number(process.env.MOCK_WINDOW_AFTER_POLLS || 0);
+        if (after > 0 && listWindowPolls < after) {
+          return reply(id, true, []);
+        }
+        return reply(id, true, [
+          {
+            windowId: "mock:1",
+            title: "Delayed İndir App",
+            process: "mockapp",
+            pid: 1234,
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            minimized: false,
+            focused: true,
+          },
+        ]);
+      }
+      case "ui_tree": {
+        uiTreePolls++;
+        const after = Number(process.env.MOCK_UI_AFTER_POLLS || 0);
+        if (after > 0 && uiTreePolls < after) {
+          return reply(id, true, { windowId: "mock:1", count: 0, truncated: false, elapsedMs: 1, elements: [] });
+        }
+        return reply(id, true, {
+          windowId: "mock:1",
+          count: 1,
+          truncated: false,
+          elapsedMs: 2,
+          elements: [{ name: req.query || "Submit", controlType: req.controlType || "Button", depth: 1 }],
+        });
+      }
+      case "ui_click":
+        return reply(id, true, {
+          method: req.useInvoke ? "invoke" : "mouse_click",
+          element: { name: req.query || "Submit", controlType: req.controlType || "Button" },
+        });
+      case "snapshot_text": {
+        const count = Number(req.maxNodes || 80);
+        const elements = Array.from({ length: count }, (_, i) => ({
+          name: `El-${i}`,
+          controlType: "Button",
+          depth: 1,
+        }));
+        return reply(id, true, {
+          targetWindowId: "mock:1",
+          windows: [{ windowId: "mock:1", title: "Mock", process: "mockapp", focused: true, minimized: false }],
+          count: elements.length,
+          truncated: false,
+          elapsedMs: 3,
+          elements,
+        });
+      }
+      case "open_url":
+        return reply(id, true, { opened: true, url: req.url, elapsedMs: 1 });
+      case "launch_app":
+        return reply(id, true, { action: "launched", app: req.app, args: req.args || "", elapsedMs: 1 });
       case "screenshot":
         if (process.env.MOCK_FAIL_SCREENSHOT === "1") {
           return reply(id, false, "simulated screenshot failure");
