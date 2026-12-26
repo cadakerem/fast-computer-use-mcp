@@ -349,6 +349,19 @@ namespace WinCuaHelper
                     Native.CloseHandle(hProc);
                 }
             }
+            if (name.Length == 0)
+            {
+                try
+                {
+                    using (Process proc = Process.GetProcessById((int)pid))
+                    {
+                        name = proc.ProcessName ?? "";
+                    }
+                }
+                catch
+                {
+                }
+            }
             cache[pid] = name;
             return name;
         }
@@ -1510,10 +1523,9 @@ namespace WinCuaHelper
             var queue = new Queue<UiQueueItem>();
             queue.Enqueue(new UiQueueItem(root, 0));
 
-            int maxVisited = Math.Max(400, maxNodes * 25);
             while (queue.Count > 0)
             {
-                if (sw.ElapsedMilliseconds >= timeoutMs || results.Count >= maxNodes || nodesVisited >= maxVisited)
+                if (sw.ElapsedMilliseconds >= timeoutMs || results.Count >= maxNodes)
                 {
                     truncated = true;
                     break;

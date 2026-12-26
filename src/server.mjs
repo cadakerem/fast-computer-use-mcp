@@ -482,7 +482,13 @@ const SNAPSHOT_OPTIONS_SCHEMA = {
     query: { type: "string", description: "Optional substring filter matching element name or automationId." },
     control_type: { type: "string", description: "Optional control type filter." },
     max_depth: { type: "integer", minimum: 1, maximum: 10, default: 4 },
-    max_nodes: { type: "integer", minimum: 1, maximum: 400, default: 60 },
+    max_nodes: {
+      type: "integer",
+      minimum: 1,
+      maximum: 60,
+      default: 60,
+      description: "Maximum elements returned in snapshot summary (capped at 60).",
+    },
     timeout_ms: { type: "integer", minimum: 100, maximum: 5000, default: 1200 },
   },
   additionalProperties: false,
@@ -781,7 +787,12 @@ export const TOOLS = [
               index: { type: "integer", minimum: 0 },
               use_invoke: { type: "boolean" },
               max_depth: { type: "integer", minimum: 1, maximum: 10 },
-              max_nodes: { type: "integer", minimum: 1, maximum: 400 },
+              max_nodes: {
+                type: "integer",
+                minimum: 1,
+                maximum: 400,
+                description: "Maximum elements returned (capped at 60 for snapshot_text steps).",
+              },
               only_interactive: { type: "boolean" },
               timeout_ms: { type: "integer", minimum: 100, maximum: 30000 },
               poll_ms: { type: "integer", minimum: 50, maximum: 1000 },
@@ -1218,11 +1229,9 @@ async function executeSingleAction(name, args = {}, defaultSpace = "screen", bat
           const wantWid = hasWindowId ? String(args.window_id).trim() : String(args.hwnd);
           const wantHwnd = hasHwnd ? Number(args.hwnd) : (process.platform === "win32" && /^\d+$/.test(wantWid) ? Number(wantWid) : null);
           match = list.find((w) => String(w.windowId) === wantWid || (wantHwnd !== null && Number(w.hwnd) === wantHwnd)) || null;
-        }
-        if (!match && targetTitle) {
+        } else if (targetTitle) {
           match = list.find((w) => containsIgnoreCase(w.title, targetTitle)) || null;
-        }
-        if (!match && targetProcess) {
+        } else if (targetProcess) {
           match = list.find((w) => containsIgnoreCase(w.process, targetProcess)) || null;
         }
         if (match) {
