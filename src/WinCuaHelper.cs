@@ -38,6 +38,9 @@ namespace WinCuaHelper
 
         public const int SW_RESTORE = 9;
         public const int DWMWA_CLOAKED = 14;
+        public const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
+        public const uint TIMER_ALL_ACCESS = 0x1F0003;
+        public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
         public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
 
@@ -213,6 +216,24 @@ namespace WinCuaHelper
 
         [DllImport("dwmapi.dll")]
         public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern IntPtr CreateWaitableTimerExW(IntPtr lpTimerAttributes, string lpTimerName, uint dwFlags, uint dwDesiredAccess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetWaitableTimer(IntPtr hTimer, ref long pDueTime, int lPeriod, IntPtr pfnCompletionRoutine, IntPtr lpArgToCompletionRoutine, bool fResume);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
     }
 
     internal static class Program
@@ -243,6 +264,95 @@ namespace WinCuaHelper
             0xA5  // RMenu (RAlt)
         };
 
+        private static IntPtr _highResTimer = IntPtr.Zero;
+        private static bool _highResTimerInit = false;
+
+        private static void PreciseSleep(int ms)
+        {
+            if (ms <= 0)
+            {
+                return;
+            }
+            if (!_highResTimerInit)
+            {
+                _highResTimerInit = true;
+                try
+                {
+                    _highResTimer = Native.CreateWaitableTimerExW(
+                        IntPtr.Zero,
+                        null,
+                        Native.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        Native.TIMER_ALL_ACCESS
+                    );
+                }
+                catch
+                {
+                    _highResTimer = IntPtr.Zero;
+                }
+            }
+            if (_highResTimer != IntPtr.Zero)
+            {
+                long dueTime = -((long)ms * 10000L);
+                if (Native.SetWaitableTimer(_highResTimer, ref dueTime, 0, IntPtr.Zero, IntPtr.Zero, false))
+                {
+                    Native.WaitForSingleObject(_highResTimer, unchecked((uint)(ms + 500)));
+                    return;
+                }
+            }
+            Thread.Sleep(ms);
+        }
+
+        private static void ClosePreciseTimer()
+        {
+            if (_highResTimer != IntPtr.Zero)
+            {
+                try
+                {
+                    Native.CloseHandle(_highResTimer);
+                }
+                catch
+                {
+                }
+                _highResTimer = IntPtr.Zero;
+            }
+        }
+
+        private static string GetProcessNameFast(uint pid, Dictionary<uint, string> cache)
+        {
+            if (pid == 0)
+            {
+                return "";
+            }
+            string cached;
+            if (cache.TryGetValue(pid, out cached))
+            {
+                return cached;
+            }
+            string name = "";
+            IntPtr hProc = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc != IntPtr.Zero)
+            {
+                try
+                {
+                    var sb = new StringBuilder(512);
+                    uint size = (uint)sb.Capacity;
+                    if (Native.QueryFullProcessImageNameW(hProc, 0, sb, ref size) && size > 0)
+                    {
+                        name = Path.GetFileNameWithoutExtension(sb.ToString(0, (int)size)) ?? "";
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    Native.CloseHandle(hProc);
+                }
+            }
+            cache[pid] = name;
+            return name;
+        }
+
         private static void Main(string[] args)
         {
             Console.InputEncoding = Encoding.UTF8;
@@ -250,35 +360,42 @@ namespace WinCuaHelper
 
             EnableDpiAwareness();
 
-            if (args.Length >= 2 && args[0] == "--once")
+            try
             {
-                string responseLine = ProcessLine(args[1]);
-                Console.Out.WriteLine(responseLine);
-                Console.Out.Flush();
-                return;
-            }
-
-            if (args.Length >= 1 && args[0] == "--daemon")
-            {
-                string line;
-                while ((line = Console.In.ReadLine()) != null)
+                if (args.Length >= 2 && args[0] == "--once")
                 {
-                    if (string.IsNullOrWhiteSpace(line))
-                    {
-                        continue;
-                    }
-                    string responseLine = ProcessLine(line);
+                    string responseLine = ProcessLine(args[1]);
                     Console.Out.WriteLine(responseLine);
                     Console.Out.Flush();
+                    return;
                 }
-                return;
-            }
 
-            var usage = new Dictionary<string, object>();
-            usage["ok"] = false;
-            usage["error"] = "Usage: WinCuaHelper.exe --daemon | --once <json>";
-            Console.Out.WriteLine(Json.Serialize(usage));
-            Console.Out.Flush();
+                if (args.Length >= 1 && args[0] == "--daemon")
+                {
+                    string line;
+                    while ((line = Console.In.ReadLine()) != null)
+                    {
+                        if (string.IsNullOrWhiteSpace(line))
+                        {
+                            continue;
+                        }
+                        string responseLine = ProcessLine(line);
+                        Console.Out.WriteLine(responseLine);
+                        Console.Out.Flush();
+                    }
+                    return;
+                }
+
+                var usage = new Dictionary<string, object>();
+                usage["ok"] = false;
+                usage["error"] = "Usage: WinCuaHelper.exe --daemon | --once <json>";
+                Console.Out.WriteLine(Json.Serialize(usage));
+                Console.Out.Flush();
+            }
+            finally
+            {
+                ClosePreciseTimer();
+            }
         }
 
         private static void EnableDpiAwareness()
@@ -469,6 +586,7 @@ namespace WinCuaHelper
         {
             IntPtr fg = Native.GetForegroundWindow();
             var list = new List<Dictionary<string, object>>();
+            var pidCache = new Dictionary<uint, string>();
 
             Native.EnumWindows(delegate (IntPtr hWnd, IntPtr lParam)
             {
@@ -519,17 +637,7 @@ namespace WinCuaHelper
 
                 uint pid = 0;
                 Native.GetWindowThreadProcessId(hWnd, out pid);
-                string procName = "";
-                try
-                {
-                    using (Process proc = Process.GetProcessById((int)pid))
-                    {
-                        procName = proc.ProcessName;
-                    }
-                }
-                catch
-                {
-                }
+                string procName = GetProcessNameFast(pid, pidCache);
 
                 var item = new Dictionary<string, object>();
                 long hwndVal = hWnd.ToInt64();
@@ -650,7 +758,7 @@ namespace WinCuaHelper
             if (Native.IsIconic(hwnd))
             {
                 Native.ShowWindow(hwnd, Native.SW_RESTORE);
-                Thread.Sleep(60);
+                PreciseSleep(60);
             }
 
             IntPtr fg = Native.GetForegroundWindow();
@@ -675,7 +783,7 @@ namespace WinCuaHelper
                 }
             }
 
-            Thread.Sleep(40);
+            PreciseSleep(40);
             bool isFocused = (Native.GetForegroundWindow() == hwnd);
             match["focused"] = isFocused;
             match["minimized"] = Native.IsIconic(hwnd);
@@ -957,7 +1065,7 @@ namespace WinCuaHelper
             if (HasValue(req, "x") && HasValue(req, "y"))
             {
                 Native.SetCursorPos(GetInt(req, "x", 0), GetInt(req, "y", 0));
-                Thread.Sleep(10);
+                PreciseSleep(10);
             }
             string button = GetString(req, "button", "left");
             uint flag = GetMouseButtonFlag(button, isDown);
@@ -978,7 +1086,7 @@ namespace WinCuaHelper
             if (HasValue(req, "x") && HasValue(req, "y"))
             {
                 Native.SetCursorPos(GetInt(req, "x", 0), GetInt(req, "y", 0));
-                Thread.Sleep(15);
+                PreciseSleep(15);
             }
 
             string button = GetString(req, "button", "left");
@@ -996,17 +1104,17 @@ namespace WinCuaHelper
                 }
                 if (modVks.Count > 0)
                 {
-                    Thread.Sleep(15);
+                    PreciseSleep(15);
                 }
 
                 for (int c = 0; c < clicks; c++)
                 {
                     SendMouseFlag(downFlag, 0);
-                    Thread.Sleep(15);
+                    PreciseSleep(15);
                     SendMouseFlag(upFlag, 0);
                     if (c < clicks - 1)
                     {
-                        Thread.Sleep(60);
+                        PreciseSleep(60);
                     }
                 }
             }
@@ -1047,7 +1155,7 @@ namespace WinCuaHelper
             try
             {
                 Native.SetCursorPos(fromX, fromY);
-                Thread.Sleep(15);
+                PreciseSleep(15);
 
                 for (int i = 0; i < modVks.Count; i++)
                 {
@@ -1055,12 +1163,12 @@ namespace WinCuaHelper
                 }
                 if (modVks.Count > 0)
                 {
-                    Thread.Sleep(15);
+                    PreciseSleep(15);
                 }
 
                 SendMouseFlag(downFlag, 0);
                 buttonPressed = true;
-                Thread.Sleep(20);
+                PreciseSleep(20);
 
                 for (int s = 1; s <= steps; s++)
                 {
@@ -1071,11 +1179,11 @@ namespace WinCuaHelper
                     Native.SetCursorPos(cx, cy);
                     if (stepSleep > 0)
                     {
-                        Thread.Sleep(stepSleep);
+                        PreciseSleep(stepSleep);
                     }
                 }
 
-                Thread.Sleep(20);
+                PreciseSleep(20);
             }
             finally
             {
@@ -1102,7 +1210,7 @@ namespace WinCuaHelper
             if (HasValue(req, "x") && HasValue(req, "y"))
             {
                 Native.SetCursorPos(GetInt(req, "x", 0), GetInt(req, "y", 0));
-                Thread.Sleep(10);
+                PreciseSleep(10);
             }
 
             int delta = GetInt(req, "delta", 0);
@@ -1193,9 +1301,9 @@ namespace WinCuaHelper
                 }
                 if (pressEnter)
                 {
-                    Thread.Sleep(30);
+                    PreciseSleep(30);
                     SendVirtualKey(0x0D, false);
-                    Thread.Sleep(5);
+                    PreciseSleep(5);
                     SendVirtualKey(0x0D, true);
                 }
             }
@@ -1223,47 +1331,47 @@ namespace WinCuaHelper
                             continue;
                         }
                         SendVirtualKey(0x0D, false);
-                        Thread.Sleep(2);
+                        PreciseSleep(2);
                         SendVirtualKey(0x0D, true);
-                        if (intervalMs > 0) Thread.Sleep(intervalMs);
+                        if (intervalMs > 0) PreciseSleep(intervalMs);
                     }
                     else if (ch == '\n')
                     {
                         SendVirtualKey(0x0D, false);
-                        Thread.Sleep(2);
+                        PreciseSleep(2);
                         SendVirtualKey(0x0D, true);
-                        if (intervalMs > 0) Thread.Sleep(intervalMs);
+                        if (intervalMs > 0) PreciseSleep(intervalMs);
                     }
                     else if (ch == '\t')
                     {
                         SendVirtualKey(0x09, false);
-                        Thread.Sleep(2);
+                        PreciseSleep(2);
                         SendVirtualKey(0x09, true);
-                        if (intervalMs > 0) Thread.Sleep(intervalMs);
+                        if (intervalMs > 0) PreciseSleep(intervalMs);
                     }
                     else if (char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
                     {
                         SendUnicodeSurrogatePair(ch, text[i + 1]);
                         i++;
-                        Thread.Sleep(unicodeDelay);
+                        PreciseSleep(unicodeDelay);
                     }
                     else if (mode != "unicode" && TrySendCharViaKeyboardLayout(ch, hkl))
                     {
-                        if (intervalMs > 0) Thread.Sleep(intervalMs);
+                        if (intervalMs > 0) PreciseSleep(intervalMs);
                     }
                     else
                     {
                         SendUnicodeChar(ch);
-                        Thread.Sleep(unicodeDelay);
+                        PreciseSleep(unicodeDelay);
                     }
                     typedCount++;
                 }
 
                 if (pressEnter)
                 {
-                    Thread.Sleep(15);
+                    PreciseSleep(15);
                     SendVirtualKey(0x0D, false);
-                    Thread.Sleep(2);
+                    PreciseSleep(2);
                     SendVirtualKey(0x0D, true);
                 }
             }
@@ -1295,10 +1403,10 @@ namespace WinCuaHelper
                         SendVirtualKey(vks[i], false);
                         if (vks.Count > 1 && i < vks.Count - 1)
                         {
-                            Thread.Sleep(10);
+                            PreciseSleep(10);
                         }
                     }
-                    Thread.Sleep(holdMs);
+                    PreciseSleep(holdMs);
                 }
                 finally
                 {
@@ -1307,13 +1415,13 @@ namespace WinCuaHelper
                         SendVirtualKey(vks[i], true);
                         if (vks.Count > 1 && i > 0)
                         {
-                            Thread.Sleep(10);
+                            PreciseSleep(10);
                         }
                     }
                 }
                 if (r < repeat - 1)
                 {
-                    Thread.Sleep(35);
+                    PreciseSleep(35);
                 }
             }
 
@@ -1328,10 +1436,12 @@ namespace WinCuaHelper
         {
             public AutomationElement Element;
             public int Depth;
-            public UiQueueItem(AutomationElement element, int depth)
+            public int CollapseCount;
+            public UiQueueItem(AutomationElement element, int depth, int collapseCount = 0)
             {
                 Element = element;
                 Depth = depth;
+                CollapseCount = collapseCount;
             }
         }
 
@@ -1374,11 +1484,13 @@ namespace WinCuaHelper
             string controlTypeFilter,
             bool onlyInteractive,
             out bool truncated,
-            out List<AutomationElement> matchedElements)
+            out List<AutomationElement> matchedElements,
+            out int nodesVisited)
         {
             var results = new List<Dictionary<string, object>>();
             matchedElements = new List<AutomationElement>();
             truncated = false;
+            nodesVisited = 0;
 
             string qTrim = (query ?? "").Trim();
             string typeLower = (controlTypeFilter ?? "").Trim().ToLowerInvariant();
@@ -1398,15 +1510,20 @@ namespace WinCuaHelper
             var queue = new Queue<UiQueueItem>();
             queue.Enqueue(new UiQueueItem(root, 0));
 
+            int maxVisited = Math.Max(400, maxNodes * 25);
             while (queue.Count > 0)
             {
-                if (sw.ElapsedMilliseconds >= timeoutMs || results.Count >= maxNodes)
+                if (sw.ElapsedMilliseconds >= timeoutMs || results.Count >= maxNodes || nodesVisited >= maxVisited)
                 {
                     truncated = true;
                     break;
                 }
 
                 UiQueueItem current = queue.Dequeue();
+                if (current.Depth > 0)
+                {
+                    nodesVisited++;
+                }
                 AutomationElement el = current.Element;
 
                 string name = "";
@@ -1562,11 +1679,32 @@ namespace WinCuaHelper
                 {
                     try
                     {
+                        var children = new List<AutomationElement>();
                         AutomationElement child = walker.GetFirstChild(el, cacheReq);
                         while (child != null && sw.ElapsedMilliseconds < timeoutMs)
                         {
-                            queue.Enqueue(new UiQueueItem(child, current.Depth + 1));
+                            children.Add(child);
                             child = walker.GetNextSibling(child, cacheReq);
+                        }
+
+                        bool isUnnamedWrapper =
+                            current.Depth > 0 &&
+                            name.Length == 0 &&
+                            automationId.Length == 0 &&
+                            (ctrlType == "Pane" || ctrlType == "Group") &&
+                            children.Count == 1 &&
+                            current.CollapseCount < 32;
+
+                        if (isUnnamedWrapper)
+                        {
+                            queue.Enqueue(new UiQueueItem(children[0], current.Depth, current.CollapseCount + 1));
+                        }
+                        else
+                        {
+                            for (int ci = 0; ci < children.Count; ci++)
+                            {
+                                queue.Enqueue(new UiQueueItem(children[ci], current.Depth + 1, 0));
+                            }
                         }
                     }
                     catch { }
@@ -1596,8 +1734,9 @@ namespace WinCuaHelper
 
             bool truncated;
             List<AutomationElement> ignored;
+            int nodesVisited;
             List<Dictionary<string, object>> elements = WalkUiTree(
-                root, maxDepth, maxNodes, timeoutMs, query, controlType, onlyInteractive, out truncated, out ignored);
+                root, maxDepth, maxNodes, timeoutMs, query, controlType, onlyInteractive, out truncated, out ignored, out nodesVisited);
             sw.Stop();
 
             var res = new Dictionary<string, object>();
@@ -1606,6 +1745,7 @@ namespace WinCuaHelper
             res["hwnd"] = hwndVal;
             res["windowTitle"] = windowTitle;
             res["count"] = elements.Count;
+            res["nodesVisited"] = nodesVisited;
             res["truncated"] = truncated;
             res["elapsedMs"] = (int)sw.ElapsedMilliseconds;
             res["elements"] = elements;
@@ -1651,8 +1791,9 @@ namespace WinCuaHelper
 
             bool truncated;
             List<AutomationElement> matched;
+            int nodesVisited;
             List<Dictionary<string, object>> elements = WalkUiTree(
-                root, maxDepth, maxNodes, timeoutMs, query, controlType, true, out truncated, out matched);
+                root, maxDepth, maxNodes, timeoutMs, query, controlType, true, out truncated, out matched, out nodesVisited);
 
             if (elements.Count == 0 || index >= elements.Count)
             {
@@ -1694,17 +1835,17 @@ namespace WinCuaHelper
             int cy = Convert.ToInt32(center["y"]);
 
             Native.SetCursorPos(cx, cy);
-            Thread.Sleep(15);
+            PreciseSleep(15);
             uint downFlag = GetMouseButtonFlag(button, true);
             uint upFlag = GetMouseButtonFlag(button, false);
             for (int c = 0; c < clicks; c++)
             {
                 SendMouseFlag(downFlag, 0);
-                Thread.Sleep(15);
+                PreciseSleep(15);
                 SendMouseFlag(upFlag, 0);
                 if (c < clicks - 1)
                 {
-                    Thread.Sleep(60);
+                    PreciseSleep(60);
                 }
             }
 
@@ -1758,8 +1899,9 @@ namespace WinCuaHelper
 
             bool truncated;
             List<AutomationElement> ignored;
+            int nodesVisited;
             List<Dictionary<string, object>> elements = WalkUiTree(
-                root, maxDepth, maxNodes, timeoutMs, query, controlType, true, out truncated, out ignored);
+                root, maxDepth, maxNodes, timeoutMs, query, controlType, true, out truncated, out ignored, out nodesVisited);
             sw.Stop();
 
             var res = new Dictionary<string, object>();
@@ -1770,6 +1912,7 @@ namespace WinCuaHelper
             res["targetTitle"] = windowTitle;
             res["windows"] = compactWindows;
             res["count"] = elements.Count;
+            res["nodesVisited"] = nodesVisited;
             res["truncated"] = truncated;
             res["elapsedMs"] = (int)sw.ElapsedMilliseconds;
             res["elements"] = elements;
@@ -1961,14 +2104,14 @@ namespace WinCuaHelper
                 if (needShift)
                 {
                     SendVirtualKey(0xA0, false); // VK_LSHIFT
-                    Thread.Sleep(10);
+                    PreciseSleep(10);
                 }
                 SendVirtualKey(vk, false);
-                Thread.Sleep(3);
+                PreciseSleep(3);
                 SendVirtualKey(vk, true);
                 if (needShift)
                 {
-                    Thread.Sleep(10);
+                    PreciseSleep(10);
                 }
             }
             finally
@@ -1997,7 +2140,7 @@ namespace WinCuaHelper
                 throw new Exception("SendInput (unicode down) failed with error " + Marshal.GetLastWin32Error());
             }
 
-            Thread.Sleep(2);
+            PreciseSleep(2);
 
             Native.INPUT[] up = new Native.INPUT[1];
             up[0].type = Native.INPUT_KEYBOARD;
@@ -2031,7 +2174,7 @@ namespace WinCuaHelper
                 throw new Exception("SendInput (unicode surrogate down) failed with error " + Marshal.GetLastWin32Error());
             }
 
-            Thread.Sleep(2);
+            PreciseSleep(2);
 
             Native.INPUT[] up = new Native.INPUT[2];
             up[0].type = Native.INPUT_KEYBOARD;
@@ -2057,7 +2200,7 @@ namespace WinCuaHelper
                 {
                     return true;
                 }
-                Thread.Sleep(15);
+                PreciseSleep(15);
             }
             return false;
         }
@@ -2170,18 +2313,18 @@ namespace WinCuaHelper
             try
             {
                 SendVirtualKey(0x11, false); // VK_CONTROL
-                Thread.Sleep(15);
+                PreciseSleep(15);
                 SendVirtualKey((ushort)'V', false);
-                Thread.Sleep(15);
+                PreciseSleep(15);
                 SendVirtualKey((ushort)'V', true);
-                Thread.Sleep(15);
+                PreciseSleep(15);
             }
             finally
             {
                 SendVirtualKey(0x11, true);
             }
 
-            Thread.Sleep(120);
+            PreciseSleep(120);
 
             if (hadPrevious)
             {

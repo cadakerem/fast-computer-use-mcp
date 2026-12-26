@@ -9,7 +9,7 @@
 
 ## ⚡ Features
 - **Zero External Dependencies:** Pure Node.js ESM (`src/server.mjs`) paired with a native C# daemon on Windows (`src/WinCuaHelper.cs`) and a pure-stdlib Python 3 modular daemon on Linux (`src/backends/linux/helper.py`) using system libraries (`ctypes` for `libxkbcommon`, `libX11`, `libXtst`, plus `gi`/`Atspi`, `Pillow`, D-Bus). No third-party npm or pip packages.
-- **UI Automation First (Turbo Mode):** `cua_snapshot_text` returns both the visible window list and the focused window's UI Automation tree (accelerated with `CacheRequest`) in ~100–300 ms — zero screenshots or image tokens required.
+- **UI Automation First (Turbo Mode):** `cua_snapshot_text` returns both the visible window list and the focused window's UI Automation tree (accelerated with `CacheRequest`) in ~100–300 ms — zero screenshots or image tokens required. On Windows, `max_depth` / `depth` represents **effective depth**: unnamed, `AutomationId`-less single-child `Pane` / `Group` wrapper containers do not consume depth budget (allowing Electron/Chromium windows to expose controls inside `Document`).
 - **Native Invoke & Click:** `cua_ui_click` focuses the target window and clicks by accessibility query; pass `use_invoke: true` to try native `InvokePattern` first without moving the cursor.
 - **Action Batching:** `cua_batch` chains up to 25 desktop steps (`focus_window`, `click`, `drag`, `scroll`, `type`, `key`, `wait`) in a single MCP round-trip.
 - **Smart Hybrid Screenshots:** Defaults to fast JPEG (`max_width: 1024`, `quality: 78`) and switches to lossless PNG or cropped `region` captures for dense UIs and tiny icons, with automatic `coordinate_space: "image"` mapping.

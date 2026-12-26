@@ -72,9 +72,9 @@ This separation allows Windows (`src/WinCuaHelper.cs`), Linux (future X11/Waylan
 | `mouse_scroll` | Scrolls `{ delta, horizontal, x?, y? }` |
 | `type_text` | Types `{ text, intervalMs, pressEnter, mode }` (`auto`/`keys`/`unicode`/`paste`) with loop failsafe |
 | `press_key` | Presses key or combo `{ keys, repeat, holdMs }` with loop failsafe |
-| `ui_tree` | Walks native accessibility tree (`windowId` / `title` / `process` / `query` / `controlType` / `maxDepth` / `maxNodes` / `onlyInteractive` / `timeoutMs`) |
+| `ui_tree` | Walks native accessibility tree (`windowId` / `title` / `process` / `query` / `controlType` / `maxDepth` / `maxNodes` / `onlyInteractive` / `timeoutMs`). Optional diagnostic `nodesVisited`. On Windows, `depth`/`maxDepth` reflect effective depth (unnamed, `AutomationId`-less single-child `Pane`/`Group` wrappers are collapsed). |
 | `ui_click` | Focuses target window (if coordinate click or minimized), finds element, optionally runs native invoke when `useInvoke && button === "left" && clicks === 1`, else clicks center |
-| `snapshot_text` | 1-shot compact window list + accessibility tree for target/focused window (`targetWindowId`, `windows[]`, `elements[]`, `elapsedMs`) |
+| `snapshot_text` | 1-shot compact window list + accessibility tree for target/focused window (`targetWindowId`, `windows[]`, `elements[]`, `elapsedMs`, optional `nodesVisited`) |
 | `open_url` | Opens `http://` or `https://` URL in default browser |
 | `launch_app` | Focuses running app or launches executable (`app`, `args?`, `focusIfRunning`) |
 | `release_all` | Releases only currently held modifier keys and mouse buttons; returns `{ released: true, releasedKeys[], releasedButtons[] }` |
