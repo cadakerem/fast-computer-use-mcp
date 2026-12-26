@@ -172,6 +172,46 @@ class CommonTests(unittest.TestCase):
                 {"x": 0, "y": 0}, max_width=0, fmt="png",
             )
 
+    def test_x11_capture_region_image_clamps_and_calls_xgetimage(self):
+        import ctypes
+        from backends.linux.display_x11 import _XImage
+
+        disp = X11DisplayAndInput.__new__(X11DisplayAndInput)
+        disp._dpy = 1
+        disp._root = 2
+        disp._screen = 0
+        calls = []
+
+        def fake_get_image(_dpy, _root, x, y, w, h, _plane, _fmt):
+            calls.append((x, y, w, h))
+            raw = (ctypes.c_ubyte * (w * h * 4))()
+            xim = _XImage(width=w, height=h, bytes_per_line=w * 4, data=ctypes.cast(raw, ctypes.c_void_p).value)
+            # Keep raw alive while fake_ptr is consumed inside capture_region_image.
+            fake_get_image._keep = (raw, xim)
+            return ctypes.pointer(xim)
+
+        fake_x11 = mock.MagicMock()
+        fake_x11.XDisplayWidth.return_value = 1280
+        fake_x11.XDisplayHeight.return_value = 800
+        fake_x11.XGetImage.side_effect = fake_get_image
+        disp._x11 = fake_x11
+        disp.get_virtual_screen = lambda: {"x": 0, "y": 0, "width": 1280, "height": 800}
+
+        img, rect = disp.capture_region_image({"x": 100, "y": 80, "width": 320, "height": 220})
+        self.assertEqual(calls[-1], (100, 80, 320, 220))
+        self.assertEqual(rect, {"x": 100, "y": 80, "width": 320, "height": 220})
+        self.assertEqual(img.size, (320, 220))
+
+        img2, rect2 = disp.capture_region_image({"x": -50, "y": -20, "width": 5000, "height": 5000})
+        self.assertEqual(calls[-1], (0, 0, 1280, 800))
+        self.assertEqual(rect2, {"x": 0, "y": 0, "width": 1280, "height": 800})
+        self.assertEqual(img2.size, (1280, 800))
+
+        n_before = len(calls)
+        with self.assertRaises(ValueError):
+            disp.capture_region_image({"x": 2000, "y": 2000, "width": 100, "height": 100})
+        self.assertEqual(len(calls), n_before)
+
     def test_predict_portal_request_path(self):
         self.assertEqual(
             predict_portal_request_path(":1.42", "abc123"),

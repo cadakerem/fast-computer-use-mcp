@@ -226,12 +226,16 @@ class LinuxCuaDaemon:
                 capture_rect = dict(primary)
 
             t_cap0 = time.monotonic()
-            img = self.display.capture_desktop_image()
+            img_bounds = vs
+            if hasattr(self.display, "capture_region_image"):
+                img, img_bounds = self.display.capture_region_image(capture_rect)
+            else:
+                img = self.display.capture_desktop_image()
             capture_ms = (time.monotonic() - t_cap0) * 1000.0
             cur = self._get_cursor()
             return process_screenshot_image(
                 img,
-                vs,
+                img_bounds,
                 capture_rect,
                 cur,
                 max_width=int(req.get("maxWidth", 1024)),

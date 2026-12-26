@@ -134,6 +134,7 @@ class X11DisplayAndInput:
         self._xtst = None
         self._dpy = None
         self._root = 0
+        self._atoms: Dict[bytes, int] = {}
         self._error_handler_cb = None
         self._held_keys: set[int] = set()
         self._held_buttons: set[int] = set()
@@ -245,10 +246,19 @@ class X11DisplayAndInput:
                 pass
             self._dpy = None
 
+    def _intern_atom(self, atom_name: bytes) -> int:
+        cached = self._atoms.get(atom_name)
+        if cached is not None:
+            return cached
+        atom = int(self._x11.XInternAtom(self._dpy, atom_name, 0))
+        if atom:
+            self._atoms[atom_name] = atom
+        return atom
+
     def _get_prop(self, wid: int, atom_name: bytes, req_type: int = 0) -> Tuple[int, int, bytes]:
         if not self._x11 or not self._dpy:
             return (0, 0, b"")
-        atom = self._x11.XInternAtom(self._dpy, atom_name, 0)
+        atom = self._intern_atom(atom_name)
         actual_type = ctypes.c_ulong()
         actual_fmt = ctypes.c_int()
         nitems = ctypes.c_ulong()
@@ -340,7 +350,7 @@ class X11DisplayAndInput:
             return []
         active_list = self._get_ulong_list(self._root, b"_NET_ACTIVE_WINDOW")
         active_wid = active_list[0] if active_list else 0
-        hidden_atom = self._x11.XInternAtom(self._dpy, b"_NET_WM_STATE_HIDDEN", 0)
+        hidden_atom = self._intern_atom(b"_NET_WM_STATE_HIDDEN")
         client_list = self._get_ulong_list(self._root, b"_NET_CLIENT_LIST")
 
         windows: List[Dict[str, Any]] = []
@@ -383,7 +393,7 @@ class X11DisplayAndInput:
         wid = int(target["windowId"].split("x11:", 1)[1], 16)
         assert self._x11 and self._dpy
 
-        atom = self._x11.XInternAtom(self._dpy, b"_NET_ACTIVE_WINDOW", 0)
+        atom = self._intern_atom(b"_NET_ACTIVE_WINDOW")
         ev = _XClientMessageEvent()
         ev.type = 33  # ClientMessage
         ev.window = wid
@@ -403,6 +413,56 @@ class X11DisplayAndInput:
         if not focused:
             raise RuntimeError(f"Failed to focus window: {target['title']}")
         return target
+
+    def capture_region_image(self, capture_rect: Dict[str, int]) -> Tuple[Any, Dict[str, int]]:
+        from PIL import Image
+
+        cw = int(capture_rect["width"])
+        ch = int(capture_rect["height"])
+        if cw <= 0 or ch <= 0:
+            raise ValueError("Invalid capture rectangle dimensions.")
+
+        vs = self.get_virtual_screen()
+        vx = int(vs.get("x", 0))
+        vy = int(vs.get("y", 0))
+        vw = max(1, int(vs.get("width", 1920)))
+        vh = max(1, int(vs.get("height", 1080)))
+        if self._x11 and self._dpy:
+            dw = int(self._x11.XDisplayWidth(self._dpy, self._screen))
+            dh = int(self._x11.XDisplayHeight(self._dpy, self._screen))
+            if dw > 0:
+                vw = min(vw, dw)
+            if dh > 0:
+                vh = min(vh, dh)
+
+        cx = int(capture_rect["x"])
+        cy = int(capture_rect["y"])
+        clamped_l = max(vx, cx)
+        clamped_t = max(vy, cy)
+        clamped_r = min(vx + vw, cx + cw)
+        clamped_b = min(vy + vh, cy + ch)
+        if clamped_r <= clamped_l or clamped_b <= clamped_t:
+            raise ValueError("Capture region lies outside virtual screen bounds.")
+
+        rw = clamped_r - clamped_l
+        rh = clamped_b - clamped_t
+        rx = clamped_l - vx
+        ry = clamped_t - vy
+        clamped_rect = {"x": clamped_l, "y": clamped_t, "width": rw, "height": rh}
+
+        if self._x11 and self._dpy:
+            img_ptr = self._x11.XGetImage(self._dpy, self._root, rx, ry, rw, rh, 0xFFFFFFFF, 2)  # ZPixmap
+            if img_ptr:
+                try:
+                    xim = img_ptr.contents
+                    nbytes = xim.bytes_per_line * xim.height
+                    buf = ctypes.string_at(xim.data, nbytes)
+                    im = Image.frombuffer("RGB", (xim.width, xim.height), buf, "raw", "BGRX", xim.bytes_per_line, 1).copy()
+                    return im, clamped_rect
+                finally:
+                    self._x11.XDestroyImage(img_ptr)
+
+        return self.capture_desktop_image(), vs
 
     def capture_desktop_image(self) -> Any:
         from PIL import Image

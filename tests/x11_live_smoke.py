@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 import stat
@@ -74,7 +76,13 @@ def main() -> int:
     try:
         time.sleep(0.8)
         term = subprocess.Popen(
-            ["xterm", "-geometry", "80x24+100+80", "-xrm", "XTerm*allowTitleOps: false", "-title", "cua-smoke-xterm"],
+            [
+                "xterm",
+                "-geometry", "80x24+100+80",
+                "-xrm", "XTerm*allowTitleOps: false",
+                "-xrm", "XTerm*cursorBlink: false",
+                "-title", "cua-smoke-xterm",
+            ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -98,13 +106,30 @@ def main() -> int:
         focused = json.loads(client.call_tool("cua_focus_window", {"title": "cua-smoke-xterm"})["content"][0]["text"])
         assert focused["focused"] is True, focused
 
-        shot_res = client.call_tool("cua_screenshot", {"format": "png", "max_width": 0})
+        from PIL import Image
+
+        shot_res = client.call_tool("cua_screenshot", {"format": "png", "max_width": 0, "draw_cursor": False})
         shot_meta = json.loads(shot_res["content"][1]["text"])
         assert shot_meta["imageWidth"] == 1280 and shot_meta["imageHeight"] == 800, shot_meta
         assert shot_meta["bytes"] > 0
+        assert "timings" in shot_meta, shot_meta
+        for tk in ("captureMs", "resizeMs", "encodeMs", "totalMs"):
+            assert tk in shot_meta["timings"] and shot_meta["timings"][tk] >= 0, shot_meta["timings"]
         saved = shot_meta["savedPath"]
         assert (stat.S_IMODE(os.stat(saved).st_mode) & 0o077) == 0, f"Screenshot not private: {saved}"
         assert (stat.S_IMODE(os.stat(os.path.dirname(saved)).st_mode) & 0o077) == 0, "Capture dir not 0700"
+
+        # Pixel-for-pixel check: direct XGetImage region capture must match cropping the full capture.
+        reg_rect = {"x": 100, "y": 80, "width": 320, "height": 220}
+        reg_res = client.call_tool("cua_screenshot", {"region": reg_rect, "format": "png", "max_width": 0, "draw_cursor": False})
+        reg_meta = json.loads(reg_res["content"][1]["text"])
+        assert reg_meta["imageWidth"] == 320 and reg_meta["imageHeight"] == 220, reg_meta
+        assert reg_meta["captureRect"] == reg_rect, reg_meta
+        assert "timings" in reg_meta, reg_meta
+        full_img = Image.open(io.BytesIO(base64.b64decode(shot_res["content"][0]["data"]))).convert("RGB")
+        reg_img = Image.open(io.BytesIO(base64.b64decode(reg_res["content"][0]["data"]))).convert("RGB")
+        full_crop = full_img.crop((100, 80, 420, 300))
+        assert full_crop.tobytes() == reg_img.tobytes(), "X11 region capture did not match cropped full screenshot pixel-for-pixel"
 
         client.call_tool("cua_mouse_move", {"x": 300, "y": 250})
         time.sleep(0.05)
