@@ -59,6 +59,9 @@ ROLE_MAP: Dict[str, str] = {
 }
 
 _INVOKE_ACTION_PRIORITY = ("click", "press", "activate", "jump", "open", "toggle")
+# Containers that some toolkits (e.g. GTK3 on Wayland) mark SHOWING=False while
+# their open popup children remain SHOWING=True.
+_PRUNE_EXEMPT_CONTAINER_ROLES = frozenset({"menu bar"})
 
 
 def normalize_role(role_name: str) -> str:
@@ -414,65 +417,73 @@ class AtspiAdapter:
                 except Exception:
                     pass
 
+                traverse_only = False
                 if prune_hidden and offscreen:
-                    continue
+                    try:
+                        raw_role = (node.get_role_name() or "").strip()
+                    except Exception:
+                        raw_role = ""
+                    if raw_role.lower() not in _PRUNE_EXEMPT_CONTAINER_ROLES:
+                        continue
+                    traverse_only = True
 
-                try:
-                    name = (node.get_name() or "").strip()
-                except Exception:
-                    pass
-                try:
-                    raw_role = (node.get_role_name() or "").strip()
-                except Exception:
-                    pass
-                try:
-                    auto_id = (node.get_accessible_id() or "").strip()
-                except Exception:
-                    pass
-                try:
-                    ext = node.get_extents(Atspi.CoordType.SCREEN)
-                    if ext.width > 0 and ext.height > 0:
-                        bx = int(ext.x) + off_x
-                        by = int(ext.y) + off_y
-                        bw = int(ext.width)
-                        bh = int(ext.height)
-                        has_bounds = True
-                except Exception:
-                    pass
+                if not traverse_only:
+                    try:
+                        name = (node.get_name() or "").strip()
+                    except Exception:
+                        pass
+                    try:
+                        raw_role = (node.get_role_name() or "").strip()
+                    except Exception:
+                        pass
+                    try:
+                        auto_id = (node.get_accessible_id() or "").strip()
+                    except Exception:
+                        pass
+                    try:
+                        ext = node.get_extents(Atspi.CoordType.SCREEN)
+                        if ext.width > 0 and ext.height > 0:
+                            bx = int(ext.x) + off_x
+                            by = int(ext.y) + off_y
+                            bw = int(ext.width)
+                            bh = int(ext.height)
+                            has_bounds = True
+                    except Exception:
+                        pass
 
-                ctrl_type = normalize_role(raw_role)
-                skip = False
-                if only_interactive:
-                    if offscreen or not has_bounds or (not name and not auto_id):
-                        skip = True
-                if not skip and q_trim:
-                    if not (contains_ignore_case(name, q_trim) or contains_ignore_case(auto_id, q_trim)):
-                        skip = True
-                if not skip and type_low:
-                    if ctrl_type.lower() != type_low and raw_role.lower() != type_low:
-                        skip = True
+                    ctrl_type = normalize_role(raw_role)
+                    skip = False
+                    if only_interactive:
+                        if offscreen or not has_bounds or (not name and not auto_id):
+                            skip = True
+                    if not skip and q_trim:
+                        if not (contains_ignore_case(name, q_trim) or contains_ignore_case(auto_id, q_trim)):
+                            skip = True
+                    if not skip and type_low:
+                        if ctrl_type.lower() != type_low and raw_role.lower() != type_low:
+                            skip = True
 
-                if not skip:
-                    item: Dict[str, Any] = {
-                        "name": name,
-                        "controlType": ctrl_type,
-                        "automationId": auto_id,
-                        "enabled": enabled,
-                        "focused": focused,
-                        "depth": depth,
-                    }
-                    if has_bounds:
-                        item["bounds"] = {"x": bx, "y": by, "width": bw, "height": bh}
-                        item["center"] = {"x": bx + bw // 2, "y": by + bh // 2}
-                    if include_value:
-                        val, val_trunc = self._read_node_value(node, raw_role, max_value_length, remaining_value_budget)
-                        if val is not None:
-                            item["value"] = val
-                            remaining_value_budget -= len(val)
-                        if val_trunc:
-                            item["valueTruncated"] = True
-                    elements.append(item)
-                    matched_nodes.append(node)
+                    if not skip:
+                        item: Dict[str, Any] = {
+                            "name": name,
+                            "controlType": ctrl_type,
+                            "automationId": auto_id,
+                            "enabled": enabled,
+                            "focused": focused,
+                            "depth": depth,
+                        }
+                        if has_bounds:
+                            item["bounds"] = {"x": bx, "y": by, "width": bw, "height": bh}
+                            item["center"] = {"x": bx + bw // 2, "y": by + bh // 2}
+                        if include_value:
+                            val, val_trunc = self._read_node_value(node, raw_role, max_value_length, remaining_value_budget)
+                            if val is not None:
+                                item["value"] = val
+                                remaining_value_budget -= len(val)
+                            if val_trunc:
+                                item["valueTruncated"] = True
+                        elements.append(item)
+                        matched_nodes.append(node)
 
             if depth < max_depth and (time.monotonic() - t0) < timeout_s:
                 try:

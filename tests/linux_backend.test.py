@@ -542,8 +542,8 @@ class CommonTests(unittest.TestCase):
         names = [e["name"] for e in els]
         self.assertNotIn("ClosedPane", names)
         self.assertNotIn("GhostRow", names, "SHOWING child under hidden parent must be pruned")
-        # Hidden node: no name/role_name/id/extents/child_count calls
-        self.assertEqual(hidden_parent.calls, ["state"])
+        # Hidden non-exempt node: checks state + role_name only; skips name/id/extents/child_count
+        self.assertEqual(hidden_parent.calls, ["state", "role_name"])
         self.assertEqual(hidden_child.calls, [])
         # Fail-open on state error & None
         self.assertIn("ErrPane", names)
@@ -587,6 +587,28 @@ class CommonTests(unittest.TestCase):
         d.a11y = fake_a11y
         self.assertEqual(d.dispatch("ui_tree", {})["nodesVisited"], 113)
         self.assertEqual(d.dispatch("snapshot_text", {})["nodesVisited"], 113)
+
+        # 7: offscreen menu bar (GTK3 Wayland open menu) traverses open children,
+        # skips emitting itself, and still prunes closed submenu subtrees
+        open_item = _TrackedNode("MenuAction_1", "menu item", showing=True)
+        open_menu = _TrackedNode("TestMenu", "menu", showing=True, children=[open_item])
+        closed_subitem = _TrackedNode("ClosedAction", "menu item", showing=True)
+        closed_menu = _TrackedNode("ClosedMenu", "menu", showing=False, children=[closed_subitem])
+        offscreen_menubar = _TrackedNode("MainMenuBar", "menu bar", showing=False, children=[open_menu, closed_menu])
+        role_err_node = _TrackedNode("BrokenOffscreen", "panel", showing=False, children=[_TrackedNode("NeverVisited", "push button", showing=True)])
+        role_err_node.get_role_name = mock.MagicMock(side_effect=RuntimeError("role IPC failure"))
+        gtk_root = _TrackedNode("GtkWin", "frame", showing=True, children=[offscreen_menubar, role_err_node])
+        with mock.patch.object(adapter, "_find_target_accessible", return_value=(gtk_root, "GtkWin", False)):
+            els_menu, _, _, _, _ = adapter.walk_tree(None, max_depth=5, only_interactive=True)
+        menu_names = [e["name"] for e in els_menu]
+        self.assertNotIn("MainMenuBar", menu_names, "offscreen menu bar itself must not be emitted")
+        self.assertIn("TestMenu", menu_names)
+        self.assertIn("MenuAction_1", menu_names, "open menu item under offscreen menu bar must be discovered")
+        self.assertNotIn("ClosedMenu", menu_names)
+        self.assertNotIn("ClosedAction", menu_names)
+        self.assertEqual(offscreen_menubar.calls, ["state", "role_name", "child_count"])
+        self.assertEqual(closed_subitem.calls, [], "closed submenu children must still be pruned")
+        self.assertNotIn("NeverVisited", menu_names, "offscreen node whose role lookup fails must still prune")
 
 
 class KeymapTests(unittest.TestCase):
