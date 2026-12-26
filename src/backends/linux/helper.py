@@ -361,6 +361,9 @@ class LinuxCuaDaemon:
                 "elapsedMs": elapsed_ms,
                 "elements": elements,
             }
+            nodes_visited = getattr(self.a11y, "last_nodes_visited", None)
+            if isinstance(nodes_visited, int) and not isinstance(nodes_visited, bool):
+                out_tree["nodesVisited"] = nodes_visited
             if include_value and any(el.get("valueTruncated") for el in elements):
                 out_tree["valueTruncated"] = True
             if not self.a11y.is_enabled:
@@ -473,6 +476,9 @@ class LinuxCuaDaemon:
                 "elapsedMs": elapsed_ms,
                 "elements": elements,
             }
+            nodes_visited = getattr(self.a11y, "last_nodes_visited", None)
+            if isinstance(nodes_visited, int) and not isinstance(nodes_visited, bool):
+                snap_out["nodesVisited"] = nodes_visited
             if include_value and any(el.get("valueTruncated") for el in elements):
                 snap_out["valueTruncated"] = True
             if not self.a11y.is_enabled:

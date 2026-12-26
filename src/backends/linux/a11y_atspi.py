@@ -76,6 +76,7 @@ class AtspiAdapter:
         self.available = False
         self.can_invoke = False
         self.is_enabled = False
+        self.last_nodes_visited: int = 0
         self._init()
 
     def _read_a11y_enabled(self) -> bool:
@@ -349,6 +350,7 @@ class AtspiAdapter:
         if not self.available or self._Atspi is None:
             raise RuntimeError("AT-SPI2 accessibility engine is unavailable.")
         Atspi = self._Atspi
+        self.last_nodes_visited = 0
         t0 = time.monotonic()
         timeout_s = clamp(int(timeout_ms), 100, 5000) / 1000.0
         deadline = t0 + timeout_s
@@ -369,9 +371,20 @@ class AtspiAdapter:
         q_trim = (query or "").strip()
         type_low = (control_type or "").strip().lower()
 
+        # Disable hidden-subtree pruning when the root window itself lacks SHOWING (e.g. toolkits that omit it).
+        prune_hidden = False
+        if only_interactive:
+            try:
+                root_ss = root.get_state_set()
+                if root_ss is not None and bool(root_ss.contains(Atspi.StateType.SHOWING)):
+                    prune_hidden = True
+            except Exception:
+                prune_hidden = False
+
         elements: List[Dict[str, Any]] = []
         matched_nodes: List[Any] = []
         truncated = find_timed_out
+        nodes_visited = 0
 
         queue = collections.deque([(root, 0)])
         while queue:
@@ -381,6 +394,7 @@ class AtspiAdapter:
 
             node, depth = queue.popleft()
             if depth > 0:
+                nodes_visited += 1
                 name = ""
                 raw_role = ""
                 auto_id = ""
@@ -389,6 +403,19 @@ class AtspiAdapter:
                 offscreen = False
                 bx = by = bw = bh = 0
                 has_bounds = False
+
+                # Check state/SHOWING first to avoid costly D-Bus calls on hidden subtrees.
+                try:
+                    ss = node.get_state_set()
+                    if ss is not None:
+                        enabled = bool(ss.contains(Atspi.StateType.ENABLED) or ss.contains(Atspi.StateType.SENSITIVE))
+                        focused = bool(ss.contains(Atspi.StateType.FOCUSED))
+                        offscreen = not bool(ss.contains(Atspi.StateType.SHOWING))
+                except Exception:
+                    pass
+
+                if prune_hidden and offscreen:
+                    continue
 
                 try:
                     name = (node.get_name() or "").strip()
@@ -400,14 +427,6 @@ class AtspiAdapter:
                     pass
                 try:
                     auto_id = (node.get_accessible_id() or "").strip()
-                except Exception:
-                    pass
-                try:
-                    ss = node.get_state_set()
-                    if ss:
-                        enabled = bool(ss.contains(Atspi.StateType.ENABLED) or ss.contains(Atspi.StateType.SENSITIVE))
-                        focused = bool(ss.contains(Atspi.StateType.FOCUSED))
-                        offscreen = not bool(ss.contains(Atspi.StateType.SHOWING))
                 except Exception:
                     pass
                 try:
@@ -470,6 +489,7 @@ class AtspiAdapter:
                     pass
 
         elapsed_ms = round((time.monotonic() - t0) * 1000)
+        self.last_nodes_visited = nodes_visited
         if not elements:
             self.is_enabled = self._read_a11y_enabled()
         return elements, matched_nodes, truncated, matched_title, elapsed_ms

@@ -451,6 +451,143 @@ class CommonTests(unittest.TestCase):
                 self.assertNotIn("value", els_big[4])
                 self.assertTrue(els_big[4]["valueTruncated"])
 
+    def test_atspi_early_showing_pruning_and_safety_guards(self):
+        class _FakeExt:
+            x = 10
+            y = 10
+            width = 100
+            height = 30
+
+        class _FakeStateSet:
+            def __init__(self, showing=True, enabled=True):
+                self._showing = showing
+                self._enabled = enabled
+
+            def contains(self, state):
+                if state == "SHOWING":
+                    return self._showing
+                if state in ("ENABLED", "SENSITIVE"):
+                    return self._enabled
+                return False
+
+        class _TrackedNode:
+            def __init__(self, name, role, *, showing=True, state_mode="ok", children=None):
+                self._name = name
+                self._role = role
+                self._showing = showing
+                self._state_mode = state_mode
+                self._children = children or []
+                self.calls = []
+
+            def get_state_set(self):
+                self.calls.append("state")
+                if self._state_mode == "raise":
+                    raise RuntimeError("state IPC failure")
+                if self._state_mode == "none":
+                    return None
+                return _FakeStateSet(showing=self._showing)
+
+            def get_name(self):
+                self.calls.append("name")
+                return self._name
+
+            def get_role_name(self):
+                self.calls.append("role_name")
+                return self._role
+
+            def get_accessible_id(self):
+                self.calls.append("id")
+                return ""
+
+            def get_extents(self, _coord):
+                self.calls.append("extents")
+                return _FakeExt()
+
+            def get_child_count(self):
+                self.calls.append("child_count")
+                return len(self._children)
+
+            def get_child_at_index(self, idx):
+                return self._children[idx]
+
+        def _make_adapter():
+            adapter = AtspiAdapter.__new__(AtspiAdapter)
+            adapter.available = True
+            adapter.is_enabled = True
+            adapter.last_nodes_visited = 0
+            fake_atspi = mock.MagicMock()
+            fake_atspi.StateType.ENABLED = "ENABLED"
+            fake_atspi.StateType.SENSITIVE = "SENSITIVE"
+            fake_atspi.StateType.FOCUSED = "FOCUSED"
+            fake_atspi.StateType.SHOWING = "SHOWING"
+            adapter._Atspi = fake_atspi
+            return adapter
+
+        def _build_tree(root_showing=True):
+            hidden_child_showing = _TrackedNode("GhostRow", "list item", showing=True)
+            hidden_parent = _TrackedNode("ClosedPane", "panel", showing=False, children=[hidden_child_showing])
+            err_child = _TrackedNode("ErrChild", "push button", showing=True)
+            err_node = _TrackedNode("ErrPane", "panel", state_mode="raise", children=[err_child])
+            none_child = _TrackedNode("NoneChild", "push button", showing=True)
+            none_node = _TrackedNode("NonePane", "panel", state_mode="none", children=[none_child])
+            visible = _TrackedNode("VisibleBtn", "push button", showing=True)
+            root = _TrackedNode("Kate", "frame", showing=root_showing, children=[hidden_parent, err_node, none_node, visible])
+            return root, hidden_parent, hidden_child_showing, err_node, err_child, none_node, none_child, visible
+
+        # 1-3: pruning ON (root SHOWING=True, only_interactive=True)
+        root, hidden_parent, hidden_child, _err_n, _err_c, _none_n, _none_c, _vis = _build_tree(root_showing=True)
+        adapter = _make_adapter()
+        with mock.patch.object(adapter, "_find_target_accessible", return_value=(root, "Kate", False)):
+            els, _, _, _, _ = adapter.walk_tree(None, max_depth=4, only_interactive=True)
+        names = [e["name"] for e in els]
+        self.assertNotIn("ClosedPane", names)
+        self.assertNotIn("GhostRow", names, "SHOWING child under hidden parent must be pruned")
+        # Hidden node: no name/role_name/id/extents/child_count calls
+        self.assertEqual(hidden_parent.calls, ["state"])
+        self.assertEqual(hidden_child.calls, [])
+        # Fail-open on state error & None
+        self.assertIn("ErrPane", names)
+        self.assertIn("ErrChild", names)
+        self.assertIn("NonePane", names)
+        self.assertIn("NoneChild", names)
+        self.assertIn("VisibleBtn", names)
+        pruned_visited = adapter.last_nodes_visited
+        self.assertEqual(pruned_visited, 6)  # hidden_parent + err(2) + none(2) + visible
+
+        # 4: only_interactive=False disables pruning
+        root2, _hp2, _hc2, _en2, _ec2, _nn2, _nc2, _v2 = _build_tree(root_showing=True)
+        with mock.patch.object(adapter, "_find_target_accessible", return_value=(root2, "Kate", False)):
+            els_all, _, _, _, _ = adapter.walk_tree(None, max_depth=4, only_interactive=False)
+        names_all = [e["name"] for e in els_all]
+        self.assertIn("ClosedPane", names_all)
+        self.assertIn("GhostRow", names_all)
+        self.assertGreater(adapter.last_nodes_visited, pruned_visited)
+
+        # 5: root without SHOWING disables pruning for the entire walk
+        root3, hp3, _hc3, _en3, _ec3, _nn3, _nc3, _v3 = _build_tree(root_showing=False)
+        with mock.patch.object(adapter, "_find_target_accessible", return_value=(root3, "Kate", False)):
+            els_noroot, _, _, _, _ = adapter.walk_tree(None, max_depth=4, only_interactive=True)
+        names_noroot = [e["name"] for e in els_noroot]
+        self.assertNotIn("ClosedPane", names_noroot)
+        self.assertIn("GhostRow", names_noroot, "root lacking SHOWING must disable pruning")
+        self.assertIn("child_count", hp3.calls)
+
+        # 6: helper.py forwards nodesVisited in ui_tree and snapshot_text
+        d = LinuxCuaDaemon.__new__(LinuxCuaDaemon)
+        fake_display = mock.MagicMock()
+        fake_display.has_window_geometry = True
+        fake_display.list_windows.return_value = [
+            {"windowId": "kwin:1", "title": "Kate", "process": "kate", "focused": True, "minimized": False}
+        ]
+        d.display = fake_display
+        fake_a11y = mock.MagicMock()
+        fake_a11y.is_enabled = True
+        fake_a11y.last_nodes_visited = 113
+        fake_a11y.walk_tree.return_value = ([], [], False, "Kate", 10)
+        d.a11y = fake_a11y
+        self.assertEqual(d.dispatch("ui_tree", {})["nodesVisited"], 113)
+        self.assertEqual(d.dispatch("snapshot_text", {})["nodesVisited"], 113)
+
 
 class KeymapTests(unittest.TestCase):
     def test_turkish_q_layout_mapping(self):
