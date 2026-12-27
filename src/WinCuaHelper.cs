@@ -1909,12 +1909,7 @@ namespace WinCuaHelper
                                     }
                                 }
                             }
-                            else if (
-                                !hasValuePattern &&
-                                (ctrlType == "Document" || ctrlType == "Edit") &&
-                                remainingValueBudget > 0 &&
-                                textPatternReads < MaxTextPatternReadsPerWalk &&
-                                sw.ElapsedMilliseconds < timeoutMs)
+                            else if (!hasValuePattern && (ctrlType == "Document" || ctrlType == "Edit"))
                             {
                                 TextPattern tp = null;
                                 object tpObj;
@@ -1939,7 +1934,7 @@ namespace WinCuaHelper
                                     }
                                 }
 
-                                if (tp == null && !cachedCheckDone)
+                                if (tp == null && !cachedCheckDone && sw.ElapsedMilliseconds < timeoutMs)
                                 {
                                     try
                                     {
@@ -1956,32 +1951,40 @@ namespace WinCuaHelper
 
                                 if (tp != null)
                                 {
-                                    textPatternReads++;
-                                    int tpLimit = Math.Min(maxValueLength, remainingValueBudget);
-                                    string tpVal;
-                                    bool tpTrunc;
-                                    if (TryReadTextPatternValue(tp, tpLimit, sw, timeoutMs, out tpVal, out tpTrunc))
+                                    if (remainingValueBudget <= 0 || textPatternReads >= MaxTextPatternReadsPerWalk || sw.ElapsedMilliseconds >= timeoutMs)
                                     {
-                                        if (tpVal.Length == 0)
+                                        node["valueTruncated"] = true;
+                                        anyValueTruncated = true;
+                                    }
+                                    else
+                                    {
+                                        textPatternReads++;
+                                        int tpLimit = Math.Min(maxValueLength, remainingValueBudget);
+                                        string tpVal;
+                                        bool tpTrunc;
+                                        if (TryReadTextPatternValue(tp, tpLimit, sw, timeoutMs, out tpVal, out tpTrunc))
                                         {
-                                            if (tpTrunc)
+                                            if (tpVal.Length == 0)
                                             {
-                                                node["valueTruncated"] = true;
-                                                anyValueTruncated = true;
+                                                if (tpTrunc)
+                                                {
+                                                    node["valueTruncated"] = true;
+                                                    anyValueTruncated = true;
+                                                }
+                                                else
+                                                {
+                                                    node["value"] = "";
+                                                }
                                             }
                                             else
                                             {
-                                                node["value"] = "";
-                                            }
-                                        }
-                                        else
-                                        {
-                                            node["value"] = tpVal;
-                                            remainingValueBudget -= tpVal.Length;
-                                            if (tpTrunc)
-                                            {
-                                                node["valueTruncated"] = true;
-                                                anyValueTruncated = true;
+                                                node["value"] = tpVal;
+                                                remainingValueBudget -= tpVal.Length;
+                                                if (tpTrunc)
+                                                {
+                                                    node["valueTruncated"] = true;
+                                                    anyValueTruncated = true;
+                                                }
                                             }
                                         }
                                     }
