@@ -2,7 +2,7 @@
 
 `src/server.mjs` is a platform-independent MCP (stdio JSON-RPC) bridge. It delegates all OS desktop interactions to a persistent backend daemon speaking **Protocol v1** over UTF-8 newline-delimited JSON pipes.
 
-This separation allows Windows (`src/WinCuaHelper.cs`), Linux (future X11/Wayland + AT-SPI2 backend), and automated regression tests (`tests/mock-helper.mjs`) to share the exact same MCP tool surface.
+This separation allows Windows (`src/WinCuaHelper.cs`), Linux (`src/backends/linux/` — Wayland/X11 + AT-SPI2), and automated regression tests (`tests/mock-helper.mjs`) to share the exact same MCP tool surface.
 
 ## 1. Transport & Process Lifecycle
 
