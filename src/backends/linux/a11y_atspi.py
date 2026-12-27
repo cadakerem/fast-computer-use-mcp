@@ -367,7 +367,7 @@ class AtspiAdapter:
             return [], [], False, matched_title or (target_window.get("title", "") if target_window else ""), round((time.monotonic() - t0) * 1000)
 
         off_x, off_y = self._compute_wayland_offset(root, target_window)
-        max_depth = clamp(int(max_depth), 1, 10)
+        max_depth = clamp(int(max_depth), 1, 20)
         max_nodes = clamp(int(max_nodes), 1, 400)
         max_value_length = clamp(int(max_value_length), 1, 2000)
         remaining_value_budget = MAX_TOTAL_VALUE_CHARS

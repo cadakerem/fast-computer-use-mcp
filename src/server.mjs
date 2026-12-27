@@ -493,6 +493,23 @@ const INCLUDE_VALUE_PROPS = {
   },
 };
 
+function makeMaxDepthSchema(defaultVal, allowHigherMaxNodes = true) {
+  const defNote = defaultVal !== undefined ? `, default ${defaultVal}` : "";
+  const pairNote = allowHigherMaxNodes
+    ? "pair with query or a higher max_nodes"
+    : "pair with query or control_type (max_nodes is capped at 60 here)";
+  const schema = {
+    type: "integer",
+    minimum: 1,
+    maximum: 20,
+    description: `Maximum accessibility tree depth (1..20${defNote}). For deep Qt/Electron UIs where elements are missing, pass 16-20 and ${pairNote}.`,
+  };
+  if (defaultVal !== undefined) {
+    schema.default = defaultVal;
+  }
+  return schema;
+}
+
 const SNAPSHOT_OPTIONS_SCHEMA = {
   type: "object",
   description: "Optional snapshot_text options when snapshot_text_after is true.",
@@ -503,7 +520,7 @@ const SNAPSHOT_OPTIONS_SCHEMA = {
     hwnd: { type: "integer", description: "Legacy Windows handle alias from cua_list_windows." },
     query: { type: "string", description: "Optional substring filter matching element name or automationId." },
     control_type: { type: "string", description: "Optional control type filter." },
-    max_depth: { type: "integer", minimum: 1, maximum: 10, default: 4 },
+    max_depth: makeMaxDepthSchema(4, false),
     max_nodes: {
       type: "integer",
       minimum: 1,
@@ -809,7 +826,7 @@ export const TOOLS = [
               control_type: { type: "string" },
               index: { type: "integer", minimum: 0 },
               use_invoke: { type: "boolean" },
-              max_depth: { type: "integer", minimum: 1, maximum: 10 },
+              max_depth: makeMaxDepthSchema(undefined, true),
               max_nodes: {
                 type: "integer",
                 minimum: 1,
@@ -863,7 +880,7 @@ export const TOOLS = [
         hwnd: { type: "integer", description: "Legacy Windows handle alias from cua_list_windows." },
         query: { type: "string", description: "Optional case-insensitive filter matching element name or automationId." },
         control_type: { type: "string", description: "Optional control type filter (e.g. 'Button', 'Edit', 'MenuItem', 'TabItem', 'Text', 'ListItem')." },
-        max_depth: { type: "integer", minimum: 1, maximum: 10, default: 4 },
+        max_depth: makeMaxDepthSchema(4, true),
         max_nodes: { type: "integer", minimum: 1, maximum: 400, default: 120 },
         only_interactive: { type: "boolean", default: true, description: "Skip offscreen/zero-size/unnamed container nodes." },
         ...INCLUDE_VALUE_PROPS,
@@ -889,7 +906,7 @@ export const TOOLS = [
         button: { type: "string", enum: ["left", "right", "middle"], default: "left" },
         clicks: { type: "integer", minimum: 1, maximum: 3, default: 1 },
         use_invoke: { type: "boolean", default: false, description: "Try UI Automation InvokePattern first before falling back to mouse click." },
-        max_depth: { type: "integer", minimum: 1, maximum: 10, default: 6 },
+        max_depth: makeMaxDepthSchema(6, true),
         max_nodes: { type: "integer", minimum: 1, maximum: 400, default: 200 },
         timeout_ms: { type: "integer", minimum: 100, maximum: 5000, default: 2500 },
         ...AFTER_ACTION_PROPS,
@@ -910,7 +927,7 @@ export const TOOLS = [
         hwnd: { type: "integer", description: "Legacy Windows handle alias from cua_list_windows." },
         query: { type: "string", description: "Optional substring filter matching element name or automationId." },
         control_type: { type: "string", description: "Optional control type filter (e.g. 'Button', 'Edit', 'MenuItem', 'TabItem')." },
-        max_depth: { type: "integer", minimum: 1, maximum: 10, default: 4 },
+        max_depth: makeMaxDepthSchema(4, true),
         max_nodes: { type: "integer", minimum: 1, maximum: 400, default: 80 },
         ...INCLUDE_VALUE_PROPS,
         timeout_ms: { type: "integer", minimum: 100, maximum: 5000, default: 1200 },

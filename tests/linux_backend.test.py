@@ -610,6 +610,87 @@ class CommonTests(unittest.TestCase):
         self.assertEqual(closed_subitem.calls, [], "closed submenu children must still be pruned")
         self.assertNotIn("NeverVisited", menu_names, "offscreen node whose role lookup fails must still prune")
 
+    def test_atspi_max_depth_cap_20_reaches_d14_and_clamps_50(self):
+        class _FakeExt:
+            x = 10
+            y = 10
+            width = 100
+            height = 30
+
+        class _FakeStateSet:
+            def contains(self, state):
+                return state in ("SHOWING", "ENABLED", "SENSITIVE")
+
+        class _ChainNode:
+            def __init__(self, name, role, child=None):
+                self._name = name
+                self._role = role
+                self._child = child
+
+            def get_state_set(self):
+                return _FakeStateSet()
+
+            def get_name(self):
+                return self._name
+
+            def get_role_name(self):
+                return self._role
+
+            def get_accessible_id(self):
+                return ""
+
+            def get_extents(self, _coord):
+                return _FakeExt()
+
+            def get_child_count(self):
+                return 1 if self._child is not None else 0
+
+            def get_child_at_index(self, idx):
+                return self._child if idx == 0 else None
+
+        # Build chain d1..d25 with named nodes at d14, d20, d21, and d25.
+        cur = _ChainNode("TooDeep25", "push button", None)
+        for depth in range(24, 0, -1):
+            if depth == 21:
+                cur = _ChainNode("TooDeep21", "push button", cur)
+            elif depth == 20:
+                cur = _ChainNode("Deep20", "push button", cur)
+            elif depth == 14:
+                cur = _ChainNode("SearchInput", "text", cur)
+            else:
+                cur = _ChainNode(f"Node{depth}", "panel", cur)
+        root = _ChainNode("DeepWin", "frame", cur)
+
+        adapter = AtspiAdapter.__new__(AtspiAdapter)
+        adapter.available = True
+        adapter.is_enabled = True
+        adapter.last_nodes_visited = 0
+        fake_atspi = mock.MagicMock()
+        fake_atspi.StateType.ENABLED = "ENABLED"
+        fake_atspi.StateType.SENSITIVE = "SENSITIVE"
+        fake_atspi.StateType.FOCUSED = "FOCUSED"
+        fake_atspi.StateType.SHOWING = "SHOWING"
+        adapter._Atspi = fake_atspi
+
+        with mock.patch.object(adapter, "_find_target_accessible", return_value=(root, "DeepWin", False)):
+            els10, _, _, _, _ = adapter.walk_tree(None, max_depth=10, only_interactive=True)
+            names10 = [e["name"] for e in els10]
+            self.assertNotIn("SearchInput", names10)
+
+            els20, _, _, _, _ = adapter.walk_tree(None, max_depth=20, only_interactive=True)
+            by_name20 = {e["name"]: e for e in els20}
+            self.assertIn("SearchInput", by_name20)
+            self.assertEqual(by_name20["SearchInput"]["depth"], 14)
+            self.assertIn("Deep20", by_name20)
+            self.assertEqual(by_name20["Deep20"]["depth"], 20)
+            self.assertNotIn("TooDeep21", by_name20)
+
+            els50, _, _, _, _ = adapter.walk_tree(None, max_depth=50, only_interactive=True)
+            names50 = [e["name"] for e in els50]
+            self.assertIn("Deep20", names50)
+            self.assertNotIn("TooDeep21", names50)
+            self.assertNotIn("TooDeep25", names50)
+
 
 class KeymapTests(unittest.TestCase):
     def test_turkish_q_layout_mapping(self):

@@ -1452,6 +1452,7 @@ namespace WinCuaHelper
         }
 
         private const int MaxTotalValueChars = 8000;
+        private const int MaxUiTreeDepth = 20;
         private const int MaxTextPatternReadsPerWalk = 3;
         private const int MaxVisibleRangesPerRead = 100;
 
@@ -2039,7 +2040,7 @@ namespace WinCuaHelper
         {
             string windowTitle;
             IntPtr hwnd = ResolveTargetWindowHwnd(req, out windowTitle);
-            int maxDepth = Clamp(GetInt(req, "maxDepth", 4), 1, 10);
+            int maxDepth = Clamp(GetInt(req, "maxDepth", 4), 1, MaxUiTreeDepth);
             int maxNodes = Clamp(GetInt(req, "maxNodes", 120), 1, 400);
             int timeoutMs = Clamp(GetInt(req, "timeoutMs", 2000), 100, 5000);
             string query = GetString(req, "query", "");
@@ -2104,7 +2105,7 @@ namespace WinCuaHelper
                 }
             }
 
-            int maxDepth = Clamp(GetInt(req, "maxDepth", 6), 1, 10);
+            int maxDepth = Clamp(GetInt(req, "maxDepth", 6), 1, MaxUiTreeDepth);
             int maxNodes = Clamp(GetInt(req, "maxNodes", 200), 1, 400);
             int timeoutMs = Clamp(GetInt(req, "timeoutMs", 2500), 100, 5000);
             int index = Math.Max(0, GetInt(req, "index", 0));
@@ -2214,7 +2215,7 @@ namespace WinCuaHelper
 
             string windowTitle;
             IntPtr hwnd = ResolveTargetWindowHwnd(req, out windowTitle);
-            int maxDepth = Clamp(GetInt(req, "maxDepth", 4), 1, 10);
+            int maxDepth = Clamp(GetInt(req, "maxDepth", 4), 1, MaxUiTreeDepth);
             int maxNodes = Clamp(GetInt(req, "maxNodes", 80), 1, 400);
             int timeoutMs = Clamp(GetInt(req, "timeoutMs", 1200), 100, 5000);
             string query = GetString(req, "query", "");
