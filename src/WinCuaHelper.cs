@@ -1452,6 +1452,120 @@ namespace WinCuaHelper
         }
 
         private const int MaxTotalValueChars = 8000;
+        private const int MaxTextPatternReadsPerWalk = 3;
+        private const int MaxVisibleRangesPerRead = 100;
+
+        private static int TrimHighSurrogateBoundary(string text, int maxLen)
+        {
+            int cut = Math.Min(maxLen, text.Length);
+            if (cut > 0 && char.IsHighSurrogate(text[cut - 1]))
+            {
+                cut--;
+            }
+            return cut;
+        }
+
+        private static bool TryReadTextPatternValue(
+            TextPattern tp,
+            int limit,
+            Stopwatch sw,
+            int timeoutMs,
+            out string value,
+            out bool wasTruncated)
+        {
+            value = null;
+            wasTruncated = false;
+            if (tp == null || limit <= 0 || sw.ElapsedMilliseconds >= timeoutMs)
+            {
+                return false;
+            }
+
+            System.Windows.Automation.Text.TextPatternRange[] ranges;
+            try
+            {
+                ranges = tp.GetVisibleRanges();
+            }
+            catch
+            {
+                return false;
+            }
+
+            if (ranges == null || ranges.Length == 0)
+            {
+                return false;
+            }
+
+            var sb = new StringBuilder();
+            int remaining = limit;
+            int maxRanges = Math.Min(ranges.Length, MaxVisibleRangesPerRead);
+            bool anyRangeRead = false;
+            for (int i = 0; i < maxRanges; i++)
+            {
+                if (ranges[i] == null)
+                {
+                    continue;
+                }
+                if (sw.ElapsedMilliseconds >= timeoutMs)
+                {
+                    if (sb.Length > 0)
+                    {
+                        wasTruncated = true;
+                        break;
+                    }
+                    return false;
+                }
+
+                string chunk;
+                try
+                {
+                    int requestLen = remaining > 0 ? remaining + 1 : 1;
+                    chunk = ranges[i].GetText(requestLen);
+                    anyRangeRead = true;
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (string.IsNullOrEmpty(chunk))
+                {
+                    continue;
+                }
+
+                if (remaining <= 0)
+                {
+                    wasTruncated = true;
+                    break;
+                }
+
+                if (chunk.Length > remaining)
+                {
+                    int cut = TrimHighSurrogateBoundary(chunk, remaining);
+                    if (cut > 0)
+                    {
+                        sb.Append(chunk, 0, cut);
+                    }
+                    remaining = 0;
+                    wasTruncated = true;
+                    break;
+                }
+
+                sb.Append(chunk);
+                remaining -= chunk.Length;
+            }
+
+            if (!anyRangeRead)
+            {
+                return false;
+            }
+            if (!wasTruncated && ranges.Length > maxRanges)
+            {
+                wasTruncated = true;
+            }
+
+            value = sb.ToString();
+            return true;
+        }
 
         private static IntPtr ResolveTargetWindowHwnd(Dictionary<string, object> req, out string windowTitle)
         {
@@ -1506,6 +1620,7 @@ namespace WinCuaHelper
 
             maxValueLength = Clamp(maxValueLength, 1, 2000);
             int remainingValueBudget = MaxTotalValueChars;
+            int textPatternReads = 0;
 
             string qTrim = (query ?? "").Trim();
             string typeLower = (controlTypeFilter ?? "").Trim().ToLowerInvariant();
@@ -1524,6 +1639,7 @@ namespace WinCuaHelper
                 cacheReq.Add(AutomationElement.IsPasswordProperty);
                 cacheReq.Add(ValuePattern.Pattern);
                 cacheReq.Add(ValuePattern.ValueProperty);
+                cacheReq.Add(TextPattern.Pattern);
             }
             cacheReq.TreeScope = TreeScope.Element;
             cacheReq.AutomationElementMode = AutomationElementMode.Full;
@@ -1554,10 +1670,10 @@ namespace WinCuaHelper
                 bool offscreen = false;
                 int bx = 0, by = 0, bw = 0, bh = 0;
                 bool hasValidBounds = false;
+                bool usedCache = false;
 
                 if (current.Depth > 0)
                 {
-                    bool usedCache = false;
                     try
                     {
                         object rawName = el.Cached.Name;
@@ -1713,29 +1829,52 @@ namespace WinCuaHelper
                         if (!isPassword)
                         {
                             string rawVal = null;
-                            try
+                            bool hasValuePattern = false;
+                            bool vpCacheChecked = false;
+                            object patObj;
+                            if (usedCache)
                             {
-                                object patObj;
-                                if (el.TryGetCachedPattern(ValuePattern.Pattern, out patObj) && patObj != null)
+                                try
                                 {
-                                    ValuePattern vp = (ValuePattern)patObj;
-                                    try
+                                    if (el.TryGetCachedPattern(ValuePattern.Pattern, out patObj) && patObj != null)
                                     {
-                                        rawVal = vp.Cached.Value;
+                                        hasValuePattern = true;
+                                        ValuePattern vp = (ValuePattern)patObj;
+                                        try
+                                        {
+                                            rawVal = vp.Cached.Value;
+                                        }
+                                        catch
+                                        {
+                                            rawVal = vp.Current.Value;
+                                        }
                                     }
-                                    catch
-                                    {
-                                        rawVal = vp.Current.Value;
-                                    }
+                                    vpCacheChecked = true;
                                 }
-                                else if (el.TryGetCurrentPattern(ValuePattern.Pattern, out patObj) && patObj != null)
+                                catch (InvalidOperationException)
                                 {
-                                    rawVal = ((ValuePattern)patObj).Current.Value;
+                                    vpCacheChecked = false;
+                                }
+                                catch
+                                {
+                                    vpCacheChecked = true;
                                 }
                             }
-                            catch
+
+                            if (!hasValuePattern && !vpCacheChecked)
                             {
-                                rawVal = null;
+                                try
+                                {
+                                    if (el.TryGetCurrentPattern(ValuePattern.Pattern, out patObj) && patObj != null)
+                                    {
+                                        hasValuePattern = true;
+                                        rawVal = ((ValuePattern)patObj).Current.Value;
+                                    }
+                                }
+                                catch
+                                {
+                                    rawVal = null;
+                                }
                             }
 
                             if (rawVal != null)
@@ -1754,11 +1893,7 @@ namespace WinCuaHelper
                                     int limit = Math.Min(maxValueLength, remainingValueBudget);
                                     if (rawVal.Length > limit)
                                     {
-                                        int cut = limit;
-                                        if (cut > 0 && char.IsHighSurrogate(rawVal[cut - 1]))
-                                        {
-                                            cut--;
-                                        }
+                                        int cut = TrimHighSurrogateBoundary(rawVal, limit);
                                         if (cut > 0)
                                         {
                                             node["value"] = rawVal.Substring(0, cut);
@@ -1771,6 +1906,84 @@ namespace WinCuaHelper
                                     {
                                         node["value"] = rawVal;
                                         remainingValueBudget -= rawVal.Length;
+                                    }
+                                }
+                            }
+                            else if (
+                                !hasValuePattern &&
+                                (ctrlType == "Document" || ctrlType == "Edit") &&
+                                remainingValueBudget > 0 &&
+                                textPatternReads < MaxTextPatternReadsPerWalk &&
+                                sw.ElapsedMilliseconds < timeoutMs)
+                            {
+                                TextPattern tp = null;
+                                object tpObj;
+                                bool cachedCheckDone = false;
+                                if (usedCache)
+                                {
+                                    try
+                                    {
+                                        if (el.TryGetCachedPattern(TextPattern.Pattern, out tpObj) && tpObj != null)
+                                        {
+                                            tp = (TextPattern)tpObj;
+                                        }
+                                        cachedCheckDone = true;
+                                    }
+                                    catch (InvalidOperationException)
+                                    {
+                                        cachedCheckDone = false;
+                                    }
+                                    catch
+                                    {
+                                        cachedCheckDone = true;
+                                    }
+                                }
+
+                                if (tp == null && !cachedCheckDone)
+                                {
+                                    try
+                                    {
+                                        if (el.TryGetCurrentPattern(TextPattern.Pattern, out tpObj) && tpObj != null)
+                                        {
+                                            tp = (TextPattern)tpObj;
+                                        }
+                                    }
+                                    catch
+                                    {
+                                        tp = null;
+                                    }
+                                }
+
+                                if (tp != null)
+                                {
+                                    textPatternReads++;
+                                    int tpLimit = Math.Min(maxValueLength, remainingValueBudget);
+                                    string tpVal;
+                                    bool tpTrunc;
+                                    if (TryReadTextPatternValue(tp, tpLimit, sw, timeoutMs, out tpVal, out tpTrunc))
+                                    {
+                                        if (tpVal.Length == 0)
+                                        {
+                                            if (tpTrunc)
+                                            {
+                                                node["valueTruncated"] = true;
+                                                anyValueTruncated = true;
+                                            }
+                                            else
+                                            {
+                                                node["value"] = "";
+                                            }
+                                        }
+                                        else
+                                        {
+                                            node["value"] = tpVal;
+                                            remainingValueBudget -= tpVal.Length;
+                                            if (tpTrunc)
+                                            {
+                                                node["valueTruncated"] = true;
+                                                anyValueTruncated = true;
+                                            }
+                                        }
                                     }
                                 }
                             }

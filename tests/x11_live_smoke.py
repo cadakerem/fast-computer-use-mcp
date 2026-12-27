@@ -60,6 +60,44 @@ class McpClient:
             self.proc.kill()
 
 
+def _stop_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=2)
+
+
+def wait_for_window(
+    client: McpClient,
+    title_substr: str,
+    procs: list[tuple[str, subprocess.Popen]],
+    timeout_s: float = 10.0,
+    poll_s: float = 0.15,
+) -> list[dict]:
+    deadline = time.monotonic() + timeout_s
+    last_wins: list[dict] = []
+    needle = title_substr.lower()
+    while True:
+        for name, proc in procs:
+            if proc.poll() is not None:
+                raise RuntimeError(f"{name} exited early with code {proc.returncode}")
+        wins = json.loads(client.call_tool("cua_list_windows")["content"][0]["text"])["windows"]
+        last_wins = wins
+        if any(needle in str(w.get("title") or "").lower() for w in wins):
+            return wins
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(poll_s, rem))
+    raise AssertionError(
+        f"Timed out after {timeout_s}s waiting for X11 window {title_substr!r}; last windows: {json.dumps(last_wins)}"
+    )
+
+
 def main() -> int:
     wm = subprocess.Popen(["openbox"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     term = None
@@ -74,7 +112,6 @@ def main() -> int:
     os.unlink(marker_tr_path)
 
     try:
-        time.sleep(0.8)
         term = subprocess.Popen(
             [
                 "xterm",
@@ -86,7 +123,6 @@ def main() -> int:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        time.sleep(1.0)
 
         client = McpClient()
         init = client.send("initialize", {"protocolVersion": "2024-11-05"})
@@ -98,7 +134,7 @@ def main() -> int:
         assert scr["displayServer"] == "x11", f"Expected x11, got {scr}"
         assert scr["primary"]["width"] == 1280 and scr["primary"]["height"] == 800, scr
 
-        wins = json.loads(client.call_tool("cua_list_windows")["content"][0]["text"])["windows"]
+        wins = wait_for_window(client, "cua-smoke-xterm", [("openbox", wm), ("xterm", term)], timeout_s=10.0)
         print("DISCOVERED X11 WINDOWS:", json.dumps(wins), flush=True)
         assert len(wins) >= 1, "Expected at least one X11 window"
         assert all(w["windowId"].startswith("x11:0x") and "hwnd" not in w for w in wins), wins
@@ -167,8 +203,7 @@ def main() -> int:
 
         client.close()
         client = None
-        term.terminate()
-        term.wait(timeout=3)
+        _stop_proc(term)
         term = None
 
         # Switch X11 keyboard layout to Turkish Q and verify UTF-8 Turkish typing via xterm -u8.
@@ -189,10 +224,10 @@ def main() -> int:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        time.sleep(1.0)
 
         tr_client = McpClient(extra_env={"CUA_XKB_LAYOUT": "tr", "CUA_XKB_VARIANT": ""})
         tr_client.send("initialize", {"protocolVersion": "2024-11-05"})
+        wait_for_window(tr_client, "cua-smoke-xterm-tr", [("openbox", wm), ("xterm-tr", tr_term)], timeout_s=10.0)
         focused_tr = json.loads(tr_client.call_tool("cua_focus_window", {"title": "cua-smoke-xterm-tr"})["content"][0]["text"])
         assert focused_tr["focused"] is True, focused_tr
 
@@ -225,14 +260,9 @@ def main() -> int:
             tr_client.close()
         if client:
             client.close()
-        if tr_term:
-            tr_term.terminate()
-            tr_term.wait(timeout=3)
-        if term:
-            term.terminate()
-            term.wait(timeout=3)
-        wm.terminate()
-        wm.wait(timeout=3)
+        _stop_proc(tr_term)
+        _stop_proc(term)
+        _stop_proc(wm)
         if os.path.exists(marker_tr_path):
             os.unlink(marker_tr_path)
         if os.path.exists(marker_path):
