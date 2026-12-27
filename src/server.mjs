@@ -1669,7 +1669,7 @@ if (isMainEntry()) {
           },
           serverInfo: {
             name: "computer-use",
-            version: "1.6.0",
+            version: "1.6.1",
           },
         });
         return;
